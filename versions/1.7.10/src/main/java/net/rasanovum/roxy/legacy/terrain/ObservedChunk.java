@@ -21,6 +21,7 @@ final class ObservedChunk implements IBlockAccess {
     private final Chunk[] neighbors = new Chunk[9];
     private int checkedNeighbors;
     int missingNeighbors;
+    int contextBorders;
     boolean ready;
 
     ObservedChunk(Chunk chunk, World world) {
@@ -31,11 +32,39 @@ final class ObservedChunk implements IBlockAccess {
 
     void prepare() {
         missingNeighbors = 0;
+        contextBorders = 0;
         checkedNeighbors = 0;
         if (ready) return;
         for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++)
             biomes[x + z * 16] = chunk.getBiomeGenForWorldCoords(x, z, world.getWorldChunkManager());
         ready = true;
+    }
+
+    /** Directions from the current section into sections which could change this block's appearance. */
+    static int borderDirections(int x, int y, int z) {
+        int center = 1 << 13;
+        int mask = center;
+        if ((x & 15) == 0) mask |= mask >>> 1;
+        else if ((x & 15) == 15) mask |= mask << 1;
+        if ((y & 15) == 0) mask |= mask >>> 3;
+        else if ((y & 15) == 15) mask |= mask << 3;
+        if ((z & 15) == 0) mask |= mask >>> 9;
+        else if ((z & 15) == 15) mask |= mask << 9;
+        return mask & ~center;
+    }
+
+    /** dx/dz point from this column toward the edited range. Direct edits always take precedence. */
+    static int changedSections(int[] borders, int dx, int dz, int firstY, int lastY, int expandedFirstY,
+        int expandedLastY) {
+        int from = Math.max(0, firstY), to = Math.min(15, lastY);
+        int direct = dx == 0 && dz == 0 && from <= to ? ((2 << to) - 1) & (-1 << from) : 0;
+        if (borders == null || (direct != 0 && expandedFirstY >= firstY && expandedLastY <= lastY)) return direct;
+        int result = direct;
+        for (int sy = expandedFirstY; sy <= expandedLastY; sy++) {
+            int dy = sy < firstY ? 1 : sy > lastY ? -1 : 0;
+            if ((borders[sy] & (1 << (13 + dx + 3 * dy + 9 * dz))) != 0) result |= 1 << sy;
+        }
+        return result;
     }
 
     private boolean inside(int x, int y, int z) {

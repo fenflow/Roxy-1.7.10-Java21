@@ -1,6 +1,5 @@
 package net.rasanovum.roxy.legacy.bridge;
 
-import java.lang.reflect.Method;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -27,6 +26,7 @@ import net.minecraftforge.common.util.ForgeDirection;
 /** Captures actual legacy renderer geometry on the client thread, before asynchronous Voxy baking. */
 public final class LegacyModelInputs {
 
+    private static CapturedQuadReader quadReader;
     private static final ModelCaptureCache<ModelSnapshot> MODELS = new ModelCaptureCache<ModelSnapshot>();
     private static final Set<String> upgradedModels = new HashSet<String>();
 
@@ -422,10 +422,7 @@ public final class LegacyModelInputs {
             renderer.renderAllFaces = allFaces;
             renderer.renderBlockByRenderType(block, x, y, z);
             List<?> quads = capture.finish();
-            Class<?> view = Class.forName("com.gtnewhorizon.gtnhlib.client.renderer.cel.model.quad.ModelQuadView");
-            Method[] values = { view.getMethod("getX", int.class), view.getMethod("getY", int.class),
-                view.getMethod("getZ", int.class), view.getMethod("getTexU", int.class),
-                view.getMethod("getTexV", int.class) };
+            if (quadReader == null) quadReader = CapturedQuadReader.load();
             float[] vertices = new float[quads.size() * 24];
             int cursor = 0;
             TextureMap atlas = Minecraft.getMinecraft()
@@ -434,21 +431,12 @@ public final class LegacyModelInputs {
             IIcon badIndexError = errorSprite(atlas, "angelica:error_block_1");
             boolean materialColours = colour == 0xffffff
                 && VisualConnections.usesMaterialColours(block, access, x, y, z);
+            // Standard RenderBlocks cubes and liquids use directional lighting even when the capture omits the flag.
+            boolean standardShade = block.getRenderType() == 0 || block.getMaterial()
+                .isLiquid();
             for (Object quad : quads) {
-                boolean shade = (Boolean) view.getMethod("hasDirectionalShading")
-                    .invoke(quad);
-                int vertexColour = ((Number) view.getMethod("getColor", int.class)
-                    .invoke(quad, 0)).intValue();
-                // Standard RenderBlocks cubes and liquids always use directional lighting. Some
-                // Angelica capture paths normalize their vertex colours and omit the quad flag.
-                shade |= block.getRenderType() == 0 || block.getMaterial()
-                    .isLiquid() || LegacyVertexColour.hasDirectionalShade(vertexColour, colour);
-                int flags = LegacyVertexColour.metadata(vertexColour, colour, shade, materialColours);
-                for (int vertex = 0; vertex < 4; vertex++) {
-                    for (Method value : values) vertices[cursor++] = ((Number) value.invoke(quad, vertex)).floatValue();
-                    // Legacy solid renderers also emit alpha-cutout overlays (notably grass sides).
-                    vertices[cursor++] = flags;
-                }
+                quadReader.copy(quad, vertices, cursor, colour, standardShade, materialColours);
+                cursor += 24;
                 // A nested RenderBlocks can emit Angelica's error cube while returning normally.
                 // Discard the partial model before Voxy samples either of those sprites.
                 if (usesSprite(vertices, cursor - 24, nullTileError)

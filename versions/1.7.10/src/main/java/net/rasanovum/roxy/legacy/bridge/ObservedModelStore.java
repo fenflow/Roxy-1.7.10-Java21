@@ -1,10 +1,12 @@
 package net.rasanovum.roxy.legacy.bridge;
 
 import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
@@ -15,19 +17,32 @@ import java.nio.file.StandardCopyOption;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.TextureMap;
 import net.minecraft.util.IIcon;
 
 /** Saves one observed static tile model per state in each world's derived LOD cache. */
-public final class ObservedModelStore {
+public final class ObservedModelStore implements AutoCloseable {
 
     private static final int FORMAT = 0x524d3101;
     private static final int MATERIAL_FORMAT = 0x524d3102;
     private static final int MAX_QUADS = 4096;
+    private static final int MAX_FILE_BYTES = 4 * 1024 * 1024;
+    private static final int MAX_PENDING_BYTES = 32 * 1024 * 1024;
     private final Path folder;
     private final Atlas atlas;
+    private final Map<Path, byte[]> pending = new HashMap<Path, byte[]>();
+    private final ExecutorService writer = Executors.newSingleThreadExecutor(job -> {
+        Thread thread = new Thread(job, "Roxy model cache writer");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private int pendingBytes;
+    private boolean directoryReady;
 
     interface Atlas {
 
@@ -74,13 +89,16 @@ public final class ObservedModelStore {
 
     public ModelSnapshot get(String name, int meta) {
         Path path = file(name, meta);
-        if (!Files.isRegularFile(path)) return null;
-        try (DataInputStream in = new DataInputStream(new BufferedInputStream(Files.newInputStream(path)))) {
+        byte[] queued;
+        synchronized (pending) {
+            queued = pending.get(path);
+        }
+        try (InputStream source = open(path, queued)) {
+            if (source == null) return null;
+            DataInputStream in = new DataInputStream(source);
             int format = in.readInt();
-            if (Files.size(path) > 4 * 1024 * 1024 || (format != FORMAT && format != MATERIAL_FORMAT)
-                || !in.readUTF()
-                    .equals(name)
-                || in.readInt() != meta) return null;
+            if ((format != FORMAT && format != MATERIAL_FORMAT) || !in.readUTF()
+                .equals(name) || in.readInt() != meta) return null;
             boolean leaves = in.readBoolean(), translucent = in.readBoolean();
             int emission = in.readUnsignedByte(), colour = in.readInt();
             int count = in.readUnsignedShort();
@@ -112,6 +130,12 @@ public final class ObservedModelStore {
         }
     }
 
+    private static InputStream open(Path path, byte[] queued) throws IOException {
+        if (queued != null) return new ByteArrayInputStream(queued);
+        if (!Files.isRegularFile(path) || Files.size(path) > MAX_FILE_BYTES) return null;
+        return new BufferedInputStream(Files.newInputStream(path));
+    }
+
     public void put(String name, int meta, ModelSnapshot model) {
         float[] vertices = model.vertices;
         if (model.fluid || vertices.length % 24 != 0
@@ -119,7 +143,6 @@ public final class ObservedModelStore {
             || model.biomeColours()
                 .size() > 4096)
             return;
-        Path temporary = null;
         try {
             // Keep ordinary models readable by older builds. Only material-coloured quads need the new width.
             int format = FORMAT;
@@ -128,11 +151,8 @@ public final class ObservedModelStore {
                 if (flags < 0 || flags > LegacyVertexColour.MAX_METADATA || flags != (int) flags) return;
                 if (flags > 7) format = MATERIAL_FORMAT;
             }
-            Files.createDirectories(folder);
-            Path target = file(name, meta);
-            temporary = Files.createTempFile(folder, "capture-", ".tmp");
-            try (DataOutputStream out = new DataOutputStream(
-                new BufferedOutputStream(Files.newOutputStream(temporary)))) {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream(Math.max(128, vertices.length * 4));
+            try (DataOutputStream out = new DataOutputStream(bytes)) {
                 out.writeInt(format);
                 out.writeUTF(name);
                 out.writeInt(meta);
@@ -167,19 +187,90 @@ public final class ObservedModelStore {
                     }
                 }
             }
-            try {
-                Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            } catch (AtomicMoveNotSupportedException e) {
-                Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
-            }
+            if (bytes.size() <= MAX_FILE_BYTES) enqueue(file(name, meta), bytes.toByteArray());
         } catch (IOException | ReflectiveOperationException | RuntimeException | LinkageError e) {
             org.apache.logging.log4j.LogManager.getLogger("Roxy")
                 .debug("Unable to save observed model {}", name, e);
-        } finally {
-            if (temporary != null) try {
-                Files.deleteIfExists(temporary);
-            } catch (IOException ignored) {}
         }
+    }
+
+    /** Only fully encoded bytes cross into the writer. The Minecraft atlas stays on the client thread. */
+    private void enqueue(Path path, byte[] data) {
+        int cost = data.length + 256;
+        synchronized (pending) {
+            while (pendingBytes + cost > MAX_PENDING_BYTES) {
+                try {
+                    pending.wait();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread()
+                        .interrupt();
+                    throw new IllegalStateException("Interrupted while queuing a model", interrupted);
+                }
+            }
+            if (writer.isShutdown()) throw new IllegalStateException("Model cache is closed");
+            pending.put(path, data);
+            pendingBytes += cost;
+            writer.execute(() -> {
+                try {
+                    synchronized (pending) {
+                        if (pending.get(path) != data) return;
+                    }
+                    write(path, data);
+                } catch (IOException | RuntimeException failure) {
+                    directoryReady = false;
+                    org.apache.logging.log4j.LogManager.getLogger("Roxy")
+                        .debug("Unable to write model cache", failure);
+                } finally {
+                    synchronized (pending) {
+                        pending.remove(path, data);
+                        pendingBytes -= cost;
+                        pending.notifyAll();
+                    }
+                }
+            });
+        }
+    }
+
+    // Pause new section captures before the hard queue limit so storage backpressure normally
+    // delays LOD ingestion without pausing gameplay.
+    public boolean hasWriteCapacity() {
+        synchronized (pending) {
+            return pendingBytes < MAX_PENDING_BYTES / 2;
+        }
+    }
+
+    private void write(Path target, byte[] data) throws IOException {
+        if (!directoryReady) {
+            Files.createDirectories(folder);
+            directoryReady = true;
+        }
+        Path temporary = Files.createTempFile(folder, "capture-", ".tmp");
+        try {
+            Files.write(temporary, data);
+            try {
+                Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException unsupported) {
+                Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            temporary = null;
+        } finally {
+            if (temporary != null) Files.deleteIfExists(temporary);
+        }
+    }
+
+    @Override
+    public void close() {
+        synchronized (pending) {
+            writer.shutdown();
+        }
+        boolean interrupted = false;
+        while (!writer.isTerminated()) try {
+            writer.awaitTermination(1, TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) {
+            interrupted = true;
+        }
+        if (interrupted) Thread.currentThread()
+            .interrupt();
     }
 
     private static float finite(float value) throws IOException {
