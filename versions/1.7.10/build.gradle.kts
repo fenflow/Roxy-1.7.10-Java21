@@ -4,7 +4,7 @@ plugins {
     id("com.gtnewhorizons.gtnhconvention")
 }
 
-version = "0.4.4-gtnh-test"
+version = "0.4.4-gtnh-alpha"
 
 // The convention plugin otherwise captures a Git-derived version before this override.
 tasks.named<com.gtnewhorizons.retrofuturagradle.mcp.InjectTagsTask>("injectTags") {

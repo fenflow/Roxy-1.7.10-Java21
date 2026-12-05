@@ -15,7 +15,7 @@ See [validation](VALIDATION.md) for evidence and remaining coverage gaps.
 
 1. Use the **Java 17–26 edition of GTNH 2.9.0-beta-3**, running **Java 21 or newer**,
    with **Angelica 2.2.10** and the pack's LWJGL3ify installation.
-2. Remove older Roxy JARs and put `roxy-0.4.3-gtnh-alpha.jar` in `.minecraft/mods`.
+2. Remove older Roxy JARs and put `roxy-0.4.4-gtnh-alpha.jar` in `.minecraft/mods`.
 3. Obtain the original [Voxy 0.2.16-beta for Minecraft 1.21.11](https://modrinth.com/mod/voxy/version/H3w2nVdU)
    separately and put it in the same `mods` folder. Keep its original filename.
 4. Launch the game, enter a world, and explore. Voxy
@@ -24,7 +24,7 @@ See [validation](VALIDATION.md) for evidence and remaining coverage gaps.
 
 ```text
 .minecraft/mods/
-  roxy-0.4.3-gtnh-alpha.jar
+  roxy-0.4.4-gtnh-alpha.jar
   voxy-0.2.16-beta+1.21.11.jar
 ```
 
@@ -82,7 +82,7 @@ chunks remain available until capture completes. Voxy's original reduction and
 database ingestion run on a bounded worker queue. Repeated scans do not recapture
 unchanged terrain; packet and block-change notifications drive updates.
 
-The 0.4.4 test build captures tile-backed models on the client thread using a tile observed in
+The 0.4.4 build captures tile-backed models on the client thread using a tile observed in
 the world. It saves a representative appearance for each block and metadata value
 in the dimension's LOD cache. Existing caches can be used as-is. Until you visit
 a previously cached tile block, its LOD may use the block's static textures.
