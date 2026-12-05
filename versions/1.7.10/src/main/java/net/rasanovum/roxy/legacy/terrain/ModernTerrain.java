@@ -30,6 +30,7 @@ import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.common.config.Configuration;
 import net.rasanovum.roxy.legacy.bridge.LegacyMapper;
 import net.rasanovum.roxy.legacy.bridge.LegacyModelInputs;
+import net.rasanovum.roxy.legacy.bridge.ObservedModelStore;
 import net.rasanovum.roxy.legacy.loader.ExternalVoxyLoader;
 import net.rasanovum.roxy.legacy.loader.LoadDiagnostics;
 import net.rasanovum.roxy.legacy.loader.VoxyJarLocator;
@@ -56,6 +57,7 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
     private WorldClient observedWorld;
     private Method ingest, ingestCapacity, registerBlock, registerBiome, draw, prepare, close, debug;
     private final Map<Block, it.unimi.dsi.fastutil.ints.Int2IntMap> states = new IdentityHashMap<Block, it.unimi.dsi.fastutil.ints.Int2IntMap>();
+    private ObservedModelStore observedModels;
     private final java.util.Set<Block> unsafeProperties = java.util.Collections
         .newSetFromMap(new IdentityHashMap<Block, Boolean>());
     private final Map<Integer, Integer> biomes = new HashMap<Integer, Integer>();
@@ -191,14 +193,15 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
         runtime = type.getConstructor(Path.class, Path.class)
             .newInstance(game, database);
         close = type.getMethod("close");
+        observedModels = new ObservedModelStore(database);
         for (String entry : (String[]) type.getMethod("requiredModels")
             .invoke(runtime)) {
             String[] parts = entry.split("\t");
-            LegacyModelInputs.captureCached(parts[0], Integer.parseInt(parts[1]));
+            LegacyModelInputs.captureCached(parts[0], Integer.parseInt(parts[1]), observedModels);
         }
         ingest = type.getMethod("ingest", int.class, int.class, int.class, long[].class);
         ingestCapacity = type.getMethod("ingestCapacity");
-        registerBlock = type.getMethod("registerBlock", String.class, int.class, int.class);
+        registerBlock = type.getMethod("registerBlock", String.class, int.class, int.class, boolean.class);
         registerBiome = type.getMethod("registerBiome", int.class);
         draw = type.getMethod(
             "render",
@@ -396,13 +399,26 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
                         states.put(block, blockStates);
                     }
                     int known = blockStates.get(key);
-                    if (known == -1) {
-                        LegacyModelInputs.capture(block, meta);
+                    // A negative cached ID means the block arrived before its tile data. Recheck only
+                    // these states so that a later block update can replace the initial static model.
+                    if (known == -1 || (known < -1 && observed.getTileEntity(wx, wy, wz) != null)) {
                         String name = Block.blockRegistry.getNameForObject(block);
-                        known = (Integer) registerBlock.invoke(runtime, name, meta, opacity);
+                        boolean needsTile = LegacyModelInputs.needsTile(block, meta);
+                        boolean hasModel = LegacyModelInputs.hasObservation(name, meta);
+                        if (!hasModel && needsTile && observed.getTileEntity(wx, wy, wz) != null) {
+                            LegacyModelInputs.captureObserved(block, meta, observed, wx, wy, wz, observedModels);
+                            hasModel = true;
+                        } else LegacyModelInputs.capture(block, meta);
+                        known = (Integer) registerBlock.invoke(
+                            runtime,
+                            name,
+                            meta,
+                            opacity,
+                            needsTile && LegacyModelInputs.needsNewBake(name, meta));
+                        if (needsTile && !hasModel) known = ~known;
                         blockStates.put(key, known);
                     }
-                    id = known;
+                    id = known < 0 ? ~known : known;
                 }
                 int sky = world.provider.hasNoSky ? 0 : chunk.getSavedLightValue(EnumSkyBlock.Sky, x, wy, z);
                 int light = chunk.getSavedLightValue(EnumSkyBlock.Block, x, wy, z);
@@ -436,7 +452,7 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
     @SubscribeEvent
     public void render(RenderWorldLastEvent event) {
         if (!renderedThisFrame && runtime != null && failure == null)
-            fail(new IllegalStateException("The Voxy handoff before translucent terrain did not run"));
+            fail(new IllegalStateException("The Voxy handoff before particles and weather did not run"));
     }
 
     @SubscribeEvent
@@ -445,28 +461,10 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
         if (event.phase == TickEvent.Phase.START) renderedThisFrame = false;
     }
 
-    public static void beforeTerrainPass(int pass, double partialTicks) {
-        if (ShaderHooks.activePipeline() != null) return;
-        if (pass == 0) INSTANCE.renderedThisFrame = false;
-        if (pass == 1 && !INSTANCE.renderedThisFrame) {
-            INSTANCE.renderedThisFrame = true;
-            INSTANCE.drawTerrain((float) partialTicks);
-        }
-    }
-
-    public static void beforeShaderDeferred() {
+    public static void beforeWorldEffects(float partialTicks) {
         if (ShaderHooks.shadowPass()) return;
-        ModernTerrain terrain = INSTANCE;
-        terrain.renderedThisFrame = true;
-        if (terrain.enabled && terrain.failure == null && terrain.world != null) try {
-            if (terrain.shaderPipeline != ShaderHooks.activePipeline()) {
-                terrain.stop(true);
-                terrain.start();
-            }
-            terrain.drawTerrain(ShaderHooks.partialTick);
-        } catch (Exception | LinkageError error) {
-            terrain.fail(error);
-        }
+        INSTANCE.renderedThisFrame = true;
+        INSTANCE.drawTerrain(partialTicks);
     }
 
     public static void prepareShaderFrame() {
@@ -544,6 +542,8 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
             LOG.error("Voxy shutdown failed", error);
         }
         runtime = null;
+        observedModels = null;
+        LegacyModelInputs.clear();
         world = null;
         states.clear();
         unsafeProperties.clear();

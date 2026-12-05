@@ -4,7 +4,11 @@ import net.rasanovum.roxy.legacy.bridge.LegacyModelInputs;
 import net.rasanovum.roxy.legacy.bridge.ModelSnapshot;
 
 /** Stable legacy state identity; full metadata is retained, including EndlessIDs extensions. */
-public record BlockState(String name, int metadata, int opacity) {
+public record BlockState(String name, int metadata, int opacity, boolean observed) {
+
+    public BlockState(String name, int metadata, int opacity) {
+        this(name, metadata, opacity, false);
+    }
 
     public BlockState {
         if (name == null || name.isEmpty()

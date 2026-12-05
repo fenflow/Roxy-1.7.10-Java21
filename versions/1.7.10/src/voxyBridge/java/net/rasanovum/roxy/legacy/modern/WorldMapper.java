@@ -69,7 +69,12 @@ public final class WorldMapper {
                 if (in.readInt() != FORMAT) throw new IOException("Not a GTNH registry mapping");
                 String name = in.readUTF();
                 if (type == 1 && id == states.size()) {
-                    BlockState state = new BlockState(name, in.readInt(), in.readUnsignedByte());
+                    // A slash before the namespace separator distinguishes a secondary bake of
+                    // the same block. Preserve 0.4.3's record size and its missing-name fallback.
+                    int slash = name.indexOf('/'), colon = name.indexOf(':');
+                    boolean observed = slash >= 0 && (colon < 0 || slash < colon);
+                    if (observed) name = name.substring(0, slash) + ':' + name.substring(slash + 1);
+                    BlockState state = new BlockState(name, in.readInt(), in.readUnsignedByte(), observed);
                     if (stateIds.put(state, id) != null) throw new IOException("Duplicate legacy state");
                     states.add(new StateEntry(id, state));
                 } else if (type == 2 && id == biomes.size()) {
@@ -116,6 +121,11 @@ public final class WorldMapper {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             DataOutputStream out = new DataOutputStream(bytes);
             out.writeInt(FORMAT);
+            if (state != null && state.observed()) {
+                int colon = name.indexOf(':');
+                if (colon < 0) throw new IllegalArgumentException("Expected qualified block name");
+                name = name.substring(0, colon) + '/' + name.substring(colon + 1);
+            }
             out.writeUTF(name);
             if (state != null) {
                 out.writeInt(state.metadata());

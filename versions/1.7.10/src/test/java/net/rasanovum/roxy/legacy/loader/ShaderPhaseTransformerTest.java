@@ -50,6 +50,9 @@ public class ShaderPhaseTransformerTest {
                         if (!(instruction instanceof MethodInsnNode)) continue;
                         MethodInsnNode call = (MethodInsnNode) instruction;
                         if (!call.owner.startsWith("net/rasanovum/roxy/")) continue;
+                        assertFalse(
+                            "Shader hand rendering follows weather and must not redraw LODs",
+                            method.name.equals("beginHand"));
                         hooks.add(call.name);
                         changed = true;
                     }
@@ -58,7 +61,6 @@ public class ShaderPhaseTransformerTest {
             }
         }
         for (String hook : new String[] { "sources", "defines", "programSet", "pipeline", "uniforms", "samplers",
-            "prepareShaderFrame", "beforeShaderDeferred" })
-            assertTrue("Missing hook in actual Angelica binary: " + hook, hooks.contains(hook));
+            "prepareShaderFrame" }) assertTrue("Missing hook in actual Angelica binary: " + hook, hooks.contains(hook));
     }
 }

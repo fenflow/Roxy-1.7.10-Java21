@@ -87,17 +87,6 @@ public final class ShaderPhaseTransformer implements IClassTransformer {
                 method.instructions.insertBefore(insn, code);
                 changed = true;
             }
-            if (transformedName.endsWith(".DeferredWorldRenderingPipeline") && method.name.equals("beginHand")
-                && method.desc.equals("()V")) {
-                method.instructions.insert(
-                    new MethodInsnNode(
-                        Opcodes.INVOKESTATIC,
-                        "net/rasanovum/roxy/legacy/terrain/ModernTerrain",
-                        "beforeShaderDeferred",
-                        "()V",
-                        false));
-                changed = true;
-            }
         }
         if (!changed) return bytes;
         ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);

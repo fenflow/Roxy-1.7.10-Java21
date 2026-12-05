@@ -44,4 +44,8 @@ public final class ModelSnapshot {
         Integer value = biomeColours.get(biome);
         return value == null ? colour : value;
     }
+
+    Map<Integer, Integer> biomeColours() {
+        return biomeColours;
+    }
 }

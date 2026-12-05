@@ -45,7 +45,11 @@ public final class WorldRuntime implements AutoCloseable {
     }
 
     public int registerBlock(String name, int metadata, int opacity) {
-        return mapper.getIdForBlockState(new BlockState(name, metadata, opacity));
+        return registerBlock(name, metadata, opacity, false);
+    }
+
+    public int registerBlock(String name, int metadata, int opacity, boolean observed) {
+        return mapper.getIdForBlockState(new BlockState(name, metadata, opacity, observed));
     }
 
     public int registerBiome(String name) {

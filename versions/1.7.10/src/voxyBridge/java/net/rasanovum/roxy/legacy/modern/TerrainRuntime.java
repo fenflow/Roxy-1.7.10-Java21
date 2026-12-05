@@ -85,8 +85,8 @@ public final class TerrainRuntime implements AutoCloseable {
         }
     }
 
-    public int registerBlock(String name, int metadata, int opacity) {
-        return world.registerBlock(name, metadata, opacity);
+    public int registerBlock(String name, int metadata, int opacity, boolean observed) {
+        return world.registerBlock(name, metadata, opacity, observed);
     }
 
     public void setDistance(int chunks) {

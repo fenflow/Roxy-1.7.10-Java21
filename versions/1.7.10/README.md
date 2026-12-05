@@ -82,10 +82,16 @@ chunks remain available until capture completes. Voxy's original reduction and
 database ingestion run on a bounded worker queue. Repeated scans do not recapture
 unchanged terrain; packet and block-change notifications drive updates.
 
-If a mod's model callback throws, Roxy caches a static textured fallback for that
-block/metadata and continues. It reports the exception once per model, with a
-fallback count in `/roxy status`. Tile-dependent appearances may be approximate
-in LODs; nearby machines continue to use their normal renderers.
+The 0.4.4 test build captures tile-backed models on the client thread using a tile observed in
+the world. It saves a representative appearance for each block and metadata value
+in the dimension's LOD cache. Existing caches can be used as-is. Until you visit
+a previously cached tile block, its LOD may use the block's static textures.
+Different machine settings or orientations that share metadata can still look
+alike at a distance.
+
+If a mod renderer fails, Roxy discards its partial geometry and uses available
+block textures and bounds. It reports the exception once per model, with a
+fallback count in `/roxy status`.
 
 ## Shader support
 

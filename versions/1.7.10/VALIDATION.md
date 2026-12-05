@@ -1,5 +1,43 @@
 # GTNH terrain validation
 
+## 0.4.4 test build — distant tile models and foreground effects
+
+[Issue #3](https://github.com/fenflow/Roxy-1.7.10-Java21/issues/3) was reported on
+GTNH 2.9.2 and Angelica 2.2.50. The in-game comparison used the disposable GTNH
+2.9.0-beta-3 client, Angelica 2.2.10, Java 25, the production Roxy JAR, and the
+separate pinned Voxy binary. Native render distance was four chunks. The wall was
+first viewed up close, then from 104 blocks away. Turning LODs off made the wall
+disappear at the far camera position.
+
+The control used the previous build with the 0.4.3 renderer. The AE2 wireless
+connector, wireless hub and security terminal all showed Angelica's red error
+texture in the LOD. The Botania floating flower became a brown cube and the IC2
+nuclear reactor lost its yellow marking. Rain animated against the sky but failed
+to cross the distant wall.
+
+The first candidate exposed a second defect. Two copies of the same cutout
+security terminal, with the same texture and bright exterior, rendered differently
+at Z=154 and Z=160. The copy on the 32-block Voxy section boundary was solid
+black. GPU readback found 156 colored texels and 100 transparent texels in each
+baked face. The boundary mesher was using the dark interior for exterior
+lighting. A regression exercises the original pinned mesher in both directions
+on each affected axis, including faces that request their own light.
+
+The final test JAR restored the three AE2 textures, the floating flower and the
+reactor marking in the same saved world. The terminal's orange frame appeared
+both on and off the section boundary. Flame and cloud particles remained visible
+in front of the LOD wall. Across two rain frames, 4,183 of 12,159 wall pixels
+changed by more than five RGB levels, compared with zero in the control. The
+renderer reported 6,414 sections captured, no pending chunks and zero model
+fallbacks. Switching LODs off and back on restored the textured wall. A second
+check with Complementary Reimagined r5.9.3 showed foreground particles over the
+wall and a running renderer.
+
+The final build passed 59 tests each on Java 21 and 25, with zero failures or
+skips, and passed the bundled-content audit. The Java 25 shader-hook test read
+the reporter's Angelica 2.2.50 binary. The tested JAR's SHA-256 is
+`1f8f5207ff5e5d975274dd0969e5bebe263d7892be7691119d52fa468d47bfd4`.
+
 ## 0.4.3 release packaging — 2026-11-16
 
 The fixes below were live-tested under a local 0.4.2 version label. Because 0.4.2

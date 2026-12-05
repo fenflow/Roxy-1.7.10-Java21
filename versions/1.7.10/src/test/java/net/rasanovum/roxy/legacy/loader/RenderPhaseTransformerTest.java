@@ -4,6 +4,9 @@ import static org.junit.Assert.*;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 
 import org.junit.Test;
 import org.objectweb.asm.ClassReader;
@@ -19,7 +22,7 @@ import org.objectweb.asm.tree.analysis.BasicVerifier;
 public class RenderPhaseTransformerTest {
 
     @Test
-    public void realLegacyRendererKeepsTerrainCallsAndValidStackFrames() throws Exception {
+    public void realLegacyRendererComposesLodsBeforeBothParticlePassesAndWeather() throws Exception {
         byte[] original;
         try (InputStream stream = getClass()
             .getResourceAsStream("/net/minecraft/client/renderer/EntityRenderer.class")) {
@@ -34,7 +37,7 @@ public class RenderPhaseTransformerTest {
             .transform("ignored", "net.minecraft.client.renderer.EntityRenderer", original);
         ClassNode type = new ClassNode(Opcodes.ASM9);
         new ClassReader(transformed).accept(type, 0);
-        int terrainCalls = 0, handoffs = 0;
+        List<String> stages = new ArrayList<String>();
         for (MethodNode method : type.methods) {
             if (!method.desc.equals("(FJ)V")
                 || !(method.name.equals("renderWorld") || method.name.equals("func_78471_a"))) continue;
@@ -43,11 +46,17 @@ public class RenderPhaseTransformerTest {
                 if (!(instruction instanceof MethodInsnNode)) continue;
                 MethodInsnNode call = (MethodInsnNode) instruction;
                 if (call.owner.equals("net/minecraft/client/renderer/RenderGlobal")
-                    && (call.name.equals("sortAndRender") || call.name.equals("func_72719_a"))) terrainCalls++;
-                if (call.name.equals("beforeTerrainPass")) handoffs++;
+                    && (call.name.equals("sortAndRender") || call.name.equals("func_72719_a"))) stages.add("terrain");
+                if (call.name.equals("beforeWorldEffects")) stages.add("lod");
+                if (call.name.equals("drawBlockDamageTexture") || call.name.equals("func_72717_a"))
+                    stages.add("damage");
+                if (call.name.equals("renderLitParticles") || call.name.equals("func_78872_b")) stages.add("lit");
+                if (call.name.equals("renderParticles") || call.name.equals("func_78874_a")) stages.add("particles");
+                if (call.name.equals("renderRainSnow") || call.name.equals("func_78474_d")) stages.add("weather");
             }
         }
-        assertTrue("All vanilla graphics branches must retain their terrain calls", terrainCalls >= 3);
-        assertEquals("Each original call must have a pass-aware handoff", terrainCalls, handoffs);
+        assertEquals(
+            Arrays.asList("terrain", "lod", "damage", "lit", "particles", "weather", "terrain", "terrain", "terrain"),
+            stages);
     }
 }

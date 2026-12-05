@@ -41,9 +41,11 @@ the installed production JAR, with no development-loader or memory override flag
 - The camera projection and model-view matrices come from GTNH's emulated legacy
   state; Voxy handles its own distant projection and final depth conversion.
 - Angelica's built sections feed original Voxy near-terrain coverage.
-- The core hook runs before native translucent terrain and leaves the original
-  RenderGlobal calls intact for Angelica's mixins. Reset the handoff for each
-  opaque pass. Establish writable depth/stencil and unclipped viewport state
+- The core hook draws once per eye after opaque terrain and entities, before
+  block damage, lit particles, ordinary particles, rain and snow. Both rendering
+  pipelines use this point so alpha-blended effects see the LOD background.
+  Leave the original draw calls intact for Angelica's mixins.
+  Establish writable depth/stencil and unclipped viewport state
   before Voxy's framebuffer clears; GTNH can leave stencil writes disabled.
 - Save/restore actual core OpenGL state. Deprecated attribute-stack operations are
   invalid in Angelica's core context. Restore indexed buffer ranges, image units,

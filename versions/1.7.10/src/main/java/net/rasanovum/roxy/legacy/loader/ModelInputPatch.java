@@ -10,11 +10,13 @@ import org.objectweb.asm.Opcodes;
 final class ModelInputPatch implements Opcodes {
 
     private static final String BAKERY = "me/cortex/voxy/client/core/model/bakery/";
+    private static final String MESHER = "me/cortex/voxy/client/core/rendering/building/RenderDataFactory";
     private static final String BRIDGE = VoxyPlatformPatch.BRIDGE;
 
     private ModelInputPatch() {}
 
     static byte[] apply(String name, byte[] input) {
+        if (name.equals(MESHER.replace('/', '.'))) return adaptBoundaryLighting(input);
         if (name.equals("me.cortex.voxy.client.core.model.ModelFactory")) return adaptLighting(input);
         if (!name.equals((BAKERY + "SoftwareModelTextureBakery").replace('/', '.'))
             && !name.equals((BAKERY + "ReuseVertexConsumer").replace('/', '.'))) return input;
@@ -122,6 +124,47 @@ final class ModelInputPatch implements Opcodes {
             }
         }, 0);
         if (hooks[0] != 1) throw new IllegalStateException("Unsupported Voxy model lighting boundary");
+        return output.toByteArray();
+    }
+
+    private static byte[] adaptBoundaryLighting(byte[] input) {
+        ClassWriter output = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        final int[] hooks = { 0 };
+        new ClassReader(input).accept(new ClassVisitor(ASM9, output) {
+
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String desc, String signature,
+                String[] exceptions) {
+                MethodVisitor method = super.visitMethod(access, name, desc, signature, exceptions);
+                if (!name.equals("generateYZNonOpaqueOuterGeometry") || !desc.equals("(I)V")) return method;
+                return new MethodVisitor(ASM9, method) {
+
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String name, String desc, boolean itf) {
+                        if (opcode == INVOKESTATIC && owner.equals(MESHER)
+                            && name.equals("applyQuadLight")
+                            && desc.equals("(JJ)J")) {
+                            // At both face emissions, the stack holds the quad and its model metadata.
+                            // These locals are the neighboring samples already fetched by the pinned mesher.
+                            super.visitVarInsn(ILOAD, 1); // axis
+                            super.visitVarInsn(ILOAD, 2); // section side
+                            super.visitVarInsn(LLOAD, 14); // cross-section voxel
+                            super.visitVarInsn(LLOAD, 21); // adjacent in-section quad
+                            super.visitMethodInsn(
+                                INVOKESTATIC,
+                                BRIDGE + "GeometryHooks",
+                                "boundaryFaceLight",
+                                "(JJIIJJ)J",
+                                false);
+                            super.visitVarInsn(LLOAD, 18); // restore metadata for Voxy's emission adjustment
+                            hooks[0]++;
+                        }
+                        super.visitMethodInsn(opcode, owner, name, desc, itf);
+                    }
+                };
+            }
+        }, 0);
+        if (hooks[0] != 2) throw new IllegalStateException("Unsupported Voxy boundary lighting calls");
         return output.toByteArray();
     }
 }

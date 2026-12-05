@@ -2,11 +2,15 @@ package net.rasanovum.roxy.legacy.loader;
 
 import static org.junit.Assert.*;
 
+import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Arrays;
+import java.util.Map;
 
 import org.junit.Assume;
 import org.junit.Test;
@@ -69,10 +73,12 @@ public class FullEngineIntegrationTest {
         try (ExternalVoxyLoader loader = new ExternalVoxyLoader(jar, root.resolve("libraries"))) {
             Class<?> runtime = loader.loadClass("net.rasanovum.roxy.legacy.modern.WorldRuntime");
             Method register = runtime.getMethod("registerBlock", String.class, int.class, int.class);
+            Method registerModel = runtime
+                .getMethod("registerBlock", String.class, int.class, int.class, boolean.class);
             Method ingest = runtime.getMethod("ingest", int.class, int.class, int.class, long[].class);
             Method read = runtime.getMethod("readSection", int.class, int.class, int.class, int.class);
             Method close = runtime.getMethod("close");
-            int block;
+            int block, observed;
             long voxel;
             Object first = runtime.getConstructor(Path.class)
                 .newInstance(database);
@@ -81,6 +87,10 @@ public class FullEngineIntegrationTest {
                     .invoke(first, "gtnh:test-biome");
                 block = (Integer) register.invoke(first, "gregtech:test-block", 60000, 15);
                 assertNotEquals(block, register.invoke(first, "gregtech:test-block", 0, 15));
+                observed = (Integer) registerModel.invoke(first, "gregtech:test-block", 60000, 15, true);
+                assertNotEquals("A live tile gets a fresh Voxy bake after the static model", block, observed);
+                verifyPreviousRecordFormat(first, block, "gregtech:test-block");
+                verifyPreviousRecordFormat(first, observed, "gregtech/test-block");
                 voxel = (0x8fL << 56) | ((long) biome << 47) | ((long) block << 27);
                 long[] full = new long[4096];
                 Arrays.fill(full, voxel);
@@ -102,9 +112,10 @@ public class FullEngineIntegrationTest {
             try {
                 assertEquals(block, register.invoke(second, "gregtech:test-block", 60000, 15));
                 assertEquals(
-                    3,
+                    4,
                     runtime.getMethod("blockCount")
                         .invoke(second));
+                assertEquals(observed, registerModel.invoke(second, "gregtech:test-block", 60000, 15, true));
                 assertLevels(second, read, voxel);
                 ingest.invoke(second, -3, 5, -7, new long[4096]);
                 for (int level = 0; level <= 4; level++) {
@@ -118,6 +129,27 @@ public class FullEngineIntegrationTest {
             }
         }
         assertEquals("The external JAR must remain unchanged", before, VoxyRuntime.sha256(jar));
+    }
+
+    private static void verifyPreviousRecordFormat(Object runtime, int id, String expectedName) throws Exception {
+        Field mapperField = runtime.getClass()
+            .getDeclaredField("mapper");
+        mapperField.setAccessible(true);
+        Object mapper = mapperField.get(runtime);
+        Field storageField = mapper.getClass()
+            .getDeclaredField("storage");
+        storageField.setAccessible(true);
+        Object storage = storageField.get(mapper);
+        Map<?, ?> records = (Map<?, ?>) storage.getClass()
+            .getMethod("getIdMappingsData")
+            .invoke(storage);
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream((byte[]) records.get((1 << 30) | id)))) {
+            assertEquals(0x524d5031, in.readInt());
+            assertEquals(expectedName, in.readUTF());
+            assertEquals(60000, in.readInt());
+            assertEquals(15, in.readUnsignedByte());
+            assertEquals("0.4.3 rejects trailing registry bytes", -1, in.read());
+        }
     }
 
     private static void assertLevels(Object runtime, Method read, long voxel) throws Exception {
