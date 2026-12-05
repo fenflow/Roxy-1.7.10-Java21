@@ -14,7 +14,11 @@ import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -31,18 +35,37 @@ public final class ObservedModelStore implements AutoCloseable {
     private static final int FORMAT = 0x524d3101;
     private static final int MATERIAL_FORMAT = 0x524d3102;
     private static final int MAX_QUADS = 4096;
-    private static final int MAX_FILE_BYTES = 4 * 1024 * 1024;
+    static final int MAX_FILE_BYTES = 4 * 1024 * 1024;
     private static final int MAX_PENDING_BYTES = 32 * 1024 * 1024;
     private final Path folder;
+    private final AppearanceModelFile appearances;
     private final Atlas atlas;
-    private final Map<Path, byte[]> pending = new HashMap<Path, byte[]>();
+    private final Map<UUID, Write> pending = new HashMap<UUID, Write>();
+    private final LinkedHashMap<UUID, Write> queue = new LinkedHashMap<UUID, Write>();
     private final ExecutorService writer = Executors.newSingleThreadExecutor(job -> {
         Thread thread = new Thread(job, "Roxy model cache writer");
         thread.setDaemon(true);
         return thread;
     });
     private int pendingBytes;
-    private boolean directoryReady;
+    private boolean directoryReady, draining;
+
+    private static final class Write {
+
+        final UUID key;
+        final byte[] data;
+        final boolean appearance;
+
+        Write(UUID key, byte[] data, boolean appearance) {
+            this.key = key;
+            this.data = data;
+            this.appearance = appearance;
+        }
+
+        int cost() {
+            return data.length + 256;
+        }
+    }
 
     interface Atlas {
 
@@ -79,21 +102,34 @@ public final class ObservedModelStore implements AutoCloseable {
 
     ObservedModelStore(Path database, Atlas atlas) {
         this.folder = database.resolve("observed-models");
+        this.appearances = new AppearanceModelFile(folder.resolve("appearances-v1.pack"));
         this.atlas = atlas;
     }
 
-    private Path file(String name, int meta) {
+    private static UUID key(String name, int meta) {
         String key = name + "\t" + meta;
-        return folder.resolve(UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8)) + ".model");
+        return UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static boolean appearance(String name) {
+        int separator = name.length() - 37;
+        return separator > 0 && name.charAt(separator) == '#';
     }
 
     public ModelSnapshot get(String name, int meta) {
-        Path path = file(name, meta);
-        byte[] queued;
+        UUID key = key(name, meta);
+        byte[] bytes;
         synchronized (pending) {
-            queued = pending.get(path);
+            Write queued = pending.get(key);
+            bytes = queued == null ? null : queued.data;
         }
-        try (InputStream source = open(path, queued)) {
+        if (bytes == null && appearance(name)) try {
+            bytes = appearances.get(key);
+        } catch (IOException | RuntimeException unreadable) {
+            // An older individual snapshot can still restore this appearance.
+        }
+        try (InputStream source = bytes == null ? open(folder.resolve(key + ".model"))
+            : new ByteArrayInputStream(bytes)) {
             if (source == null) return null;
             DataInputStream in = new DataInputStream(source);
             int format = in.readInt();
@@ -130,8 +166,7 @@ public final class ObservedModelStore implements AutoCloseable {
         }
     }
 
-    private static InputStream open(Path path, byte[] queued) throws IOException {
-        if (queued != null) return new ByteArrayInputStream(queued);
+    private static InputStream open(Path path) throws IOException {
         if (!Files.isRegularFile(path) || Files.size(path) > MAX_FILE_BYTES) return null;
         return new BufferedInputStream(Files.newInputStream(path));
     }
@@ -185,9 +220,11 @@ public final class ObservedModelStore implements AutoCloseable {
                         if (format == MATERIAL_FORMAT) out.writeInt((int) vertices[i + 5]);
                         else out.writeByte((int) vertices[i + 5]);
                     }
+                    if (bytes.size() > MAX_FILE_BYTES) return;
                 }
             }
-            if (bytes.size() <= MAX_FILE_BYTES) enqueue(file(name, meta), bytes.toByteArray());
+            if (bytes.size() <= MAX_FILE_BYTES)
+                enqueue(new Write(key(name, meta), bytes.toByteArray(), appearance(name)));
         } catch (IOException | ReflectiveOperationException | RuntimeException | LinkageError e) {
             org.apache.logging.log4j.LogManager.getLogger("Roxy")
                 .debug("Unable to save observed model {}", name, e);
@@ -195,10 +232,9 @@ public final class ObservedModelStore implements AutoCloseable {
     }
 
     /** Only fully encoded bytes cross into the writer. The Minecraft atlas stays on the client thread. */
-    private void enqueue(Path path, byte[] data) {
-        int cost = data.length + 256;
+    private void enqueue(Write write) {
         synchronized (pending) {
-            while (pendingBytes + cost > MAX_PENDING_BYTES) {
+            while (pendingBytes + write.cost() > MAX_PENDING_BYTES && !writer.isShutdown()) {
                 try {
                     pending.wait();
                 } catch (InterruptedException interrupted) {
@@ -208,26 +244,67 @@ public final class ObservedModelStore implements AutoCloseable {
                 }
             }
             if (writer.isShutdown()) throw new IllegalStateException("Model cache is closed");
-            pending.put(path, data);
-            pendingBytes += cost;
-            writer.execute(() -> {
-                try {
-                    synchronized (pending) {
-                        if (pending.get(path) != data) return;
-                    }
-                    write(path, data);
-                } catch (IOException | RuntimeException failure) {
-                    directoryReady = false;
-                    org.apache.logging.log4j.LogManager.getLogger("Roxy")
-                        .debug("Unable to write model cache", failure);
-                } finally {
-                    synchronized (pending) {
-                        pending.remove(path, data);
-                        pendingBytes -= cost;
-                        pending.notifyAll();
-                    }
+            pending.put(write.key, write);
+            Write replaced = queue.put(write.key, write);
+            if (replaced != null) pendingBytes -= replaced.cost();
+            pendingBytes += write.cost();
+            if (!draining) {
+                draining = true;
+                writer.execute(this::drain);
+            }
+        }
+    }
+
+    private void drain() {
+        while (true) {
+            List<Write> batch = new ArrayList<Write>();
+            synchronized (pending) {
+                if (queue.isEmpty()) {
+                    draining = false;
+                    return;
                 }
-            });
+                Iterator<Write> items = queue.values()
+                    .iterator();
+                int bytes = 0;
+                while (items.hasNext() && batch.size() < 128 && bytes < 1024 * 1024) {
+                    Write item = items.next();
+                    batch.add(item);
+                    bytes += item.cost();
+                    items.remove();
+                }
+            }
+            try {
+                Map<UUID, byte[]> grouped = new LinkedHashMap<UUID, byte[]>();
+                for (Write item : batch) {
+                    if (item.appearance) grouped.put(item.key, item.data);
+                    else retry(() -> write(folder.resolve(item.key + ".model"), item.data));
+                }
+                if (!grouped.isEmpty()) retry(() -> appearances.append(grouped));
+            } finally {
+                synchronized (pending) {
+                    for (Write item : batch) {
+                        pending.remove(item.key, item);
+                        pendingBytes -= item.cost();
+                    }
+                    pending.notifyAll();
+                }
+            }
+        }
+    }
+
+    private interface DiskWrite {
+
+        void run() throws IOException;
+    }
+
+    private void retry(DiskWrite operation) {
+        for (int attempt = 0; attempt < 2; attempt++) try {
+            operation.run();
+            return;
+        } catch (IOException | RuntimeException failure) {
+            directoryReady = false;
+            if (attempt == 1) org.apache.logging.log4j.LogManager.getLogger("Roxy")
+                .warn("Unable to persist observed model cache", failure);
         }
     }
 
@@ -262,6 +339,7 @@ public final class ObservedModelStore implements AutoCloseable {
     public void close() {
         synchronized (pending) {
             writer.shutdown();
+            pending.notifyAll();
         }
         boolean interrupted = false;
         while (!writer.isTerminated()) try {
@@ -269,8 +347,15 @@ public final class ObservedModelStore implements AutoCloseable {
         } catch (InterruptedException ignored) {
             interrupted = true;
         }
-        if (interrupted) Thread.currentThread()
-            .interrupt();
+        try {
+            appearances.close();
+        } catch (IOException failure) {
+            org.apache.logging.log4j.LogManager.getLogger("Roxy")
+                .warn("Unable to flush appearance models", failure);
+        } finally {
+            if (interrupted) Thread.currentThread()
+                .interrupt();
+        }
     }
 
     private static float finite(float value) throws IOException {

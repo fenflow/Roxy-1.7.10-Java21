@@ -15,14 +15,13 @@ import net.minecraftforge.common.util.ForgeDirection;
 final class ObservedChunk implements IBlockAccess {
 
     final Chunk chunk;
-    final BiomeGenBase[] biomes = new BiomeGenBase[256];
+    private final BiomeGenBase[] biomes = new BiomeGenBase[256];
     final boolean noSky;
     private final World world;
     private final Chunk[] neighbors = new Chunk[9];
     private int checkedNeighbors;
     int missingNeighbors;
     int contextBorders;
-    boolean ready;
 
     ObservedChunk(Chunk chunk, World world) {
         this.chunk = chunk;
@@ -34,10 +33,6 @@ final class ObservedChunk implements IBlockAccess {
         missingNeighbors = 0;
         contextBorders = 0;
         checkedNeighbors = 0;
-        if (ready) return;
-        for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++)
-            biomes[x + z * 16] = chunk.getBiomeGenForWorldCoords(x, z, world.getWorldChunkManager());
-        ready = true;
     }
 
     /** Directions from the current section into sections which could change this block's appearance. */
@@ -137,7 +132,10 @@ final class ObservedChunk implements IBlockAccess {
             Chunk at = source(x, 0, z);
             if (at != null) return at.getBiomeGenForWorldCoords(x & 15, z & 15, world.getWorldChunkManager());
         }
-        return biomes[(x & 15) + (z & 15) * 16];
+        int index = (x & 15) + (z & 15) * 16;
+        if (biomes[index] == null)
+            biomes[index] = chunk.getBiomeGenForWorldCoords(x & 15, z & 15, world.getWorldChunkManager());
+        return biomes[index];
     }
 
     public int getHeight() {

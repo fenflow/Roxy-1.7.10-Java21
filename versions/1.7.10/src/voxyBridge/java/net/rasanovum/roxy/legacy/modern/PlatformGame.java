@@ -46,12 +46,14 @@ public final class PlatformGame {
 
     public static final class Options {
 
+        private final Option distance = new Option();
+
         public int method_38521() {
             return renderDistance;
         }
 
         public Option method_42503() {
-            return new Option();
+            return distance;
         }
     }
 

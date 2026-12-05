@@ -138,11 +138,7 @@ public final class WorldMapper {
                 out.writeInt(state.metadata());
                 out.writeByte(state.opacity());
             }
-            byte[] data = bytes.toByteArray();
-            ByteBuffer direct = ByteBuffer.allocateDirect(data.length);
-            direct.put(data)
-                .flip();
-            storage.putIdMapping(key, direct);
+            storage.putIdMapping(key, ByteBuffer.wrap(bytes.toByteArray()));
         } catch (IOException error) {
             throw new UncheckedIOException(error);
         }

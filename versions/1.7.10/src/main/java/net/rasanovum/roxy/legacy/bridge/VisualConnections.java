@@ -73,6 +73,10 @@ public final class VisualConnections {
         return FAMILIES.get(block.getClass()) != Family.NONE;
     }
 
+    static boolean isCableBus(Block block) {
+        return FAMILIES.get(block.getClass()) == Family.AE_CABLE;
+    }
+
     /** These multipart renderers select material colours per quad, independently of the block colour multiplier. */
     static boolean usesMaterialColours(Block block, IBlockAccess access, int x, int y, int z) {
         Family family = FAMILIES.get(block.getClass());
@@ -135,7 +139,10 @@ public final class VisualConnections {
     static String cable(TileEntity tile, IBlockAccess world, int x, int y, int z) throws ReflectiveOperationException {
         Object centre = GET_PART.call(tile, ForgeDirection.UNKNOWN);
         Object facades = GET_FACADES.call(tile);
-        StringBuilder key = new StringBuilder("ae");
+        if (facades != null && Boolean.TRUE.equals(FACADES_EMPTY.optional(facades))) facades = null;
+        // Older captures inherited the previous native pass and could persist only a glass fallback or facade.
+        // Give both-pass captures a new identity so observing a cable also repairs its existing LOD.
+        StringBuilder key = new StringBuilder("ae/pass01");
         appendPart(key, centre);
         key.append('/')
             .append(GET_COLOR.call(tile));
@@ -204,8 +211,18 @@ public final class VisualConnections {
         // GT also encodes its foam state in the high bits of this byte.
         key.append(':')
             .append(((Number) PIPE_CONNECTIONS.call(tile)).intValue() & 255);
+        // The stock GT pipe updates this bit mask in applyCover each time it installs/removes a cover.
+        // Keep calling hasCoverAtSide on other implementations, which may override its behavior.
+        int coverMask = -1;
+        if (tile.getClass()
+            .getName()
+            .equals("gregtech.api.metatileentity.BaseMetaPipeEntity")) {
+            Number valid = (Number) VALID_COVERS.optional(tile);
+            if (valid != null) coverMask = valid.intValue() & 63;
+        }
         for (ForgeDirection side : ForgeDirection.VALID_DIRECTIONS) {
-            if (!Boolean.TRUE.equals(HAS_COVER.call(tile, side))) continue;
+            if (coverMask >= 0 ? (coverMask & side.flag) == 0 : !Boolean.TRUE.equals(HAS_COVER.call(tile, side)))
+                continue;
             Object cover = GET_COVER.call(tile, side);
             key.append(';')
                 .append(side.ordinal())
@@ -271,11 +288,19 @@ public final class VisualConnections {
         return mask;
     }
 
+    private static final String[] descriptions = new String[1024];
+    private static final String[] digests = new String[descriptions.length];
+
     private static String digest(StringBuilder key) {
-        return UUID.nameUUIDFromBytes(
-            key.toString()
-                .getBytes(StandardCharsets.UTF_8))
-            .toString();
+        // Tile and neighbor properties were read for this observation. Reuse only an exact, complete description.
+        String description = key.toString();
+        int slot = it.unimi.dsi.fastutil.HashCommon.mix(description.hashCode()) & (descriptions.length - 1);
+        if (!description.equals(descriptions[slot])) {
+            digests[slot] = UUID.nameUUIDFromBytes(description.getBytes(StandardCharsets.UTF_8))
+                .toString();
+            descriptions[slot] = description;
+        }
+        return digests[slot];
     }
 
     private static void appendStack(StringBuilder key, ItemStack stack) {
@@ -292,6 +317,12 @@ public final class VisualConnections {
     /** Resolve optional mod methods once per implementation class, including missing optional features. */
     private static final class Call {
 
+        private static final Object[] NO_ARGS = new Object[0];
+        private static final Object[][] SIDE_ARGS = new Object[ForgeDirection.values().length][];
+        static {
+            for (ForgeDirection side : ForgeDirection.values()) SIDE_ARGS[side.ordinal()] = new Object[] { side };
+        }
+
         final String name;
         final Class<?>[] parameters;
         final ClassValue<Optional<Method>> methods = new ClassValue<Optional<Method>>() {
@@ -299,7 +330,9 @@ public final class VisualConnections {
             @Override
             protected Optional<Method> computeValue(Class<?> type) {
                 try {
-                    return Optional.of(type.getMethod(name, parameters));
+                    Method method = type.getMethod(name, parameters);
+                    method.setAccessible(true);
+                    return Optional.of(method);
                 } catch (NoSuchMethodException missingPublicMethod) {
                     // AE's channel-overlay accessors are package/protected methods on PartCable.
                     for (Class<?> base = type; base != null; base = base.getSuperclass()) {
@@ -325,12 +358,36 @@ public final class VisualConnections {
         }
 
         Object optional(Object receiver, Object... args) throws ReflectiveOperationException {
-            return present(receiver) ? call(receiver, args) : null;
+            Method method = methods.get(receiver.getClass())
+                .orElse(null);
+            return method == null ? null : invoke(method, receiver, args);
+        }
+
+        Object optional(Object receiver) throws ReflectiveOperationException {
+            return optional(receiver, NO_ARGS);
+        }
+
+        Object optional(Object receiver, ForgeDirection side) throws ReflectiveOperationException {
+            return optional(receiver, SIDE_ARGS[side.ordinal()]);
+        }
+
+        Object call(Object receiver) throws ReflectiveOperationException {
+            return call(receiver, NO_ARGS);
+        }
+
+        Object call(Object receiver, ForgeDirection side) throws ReflectiveOperationException {
+            return call(receiver, SIDE_ARGS[side.ordinal()]);
         }
 
         Object call(Object receiver, Object... args) throws ReflectiveOperationException {
             Method method = methods.get(receiver.getClass())
-                .orElseThrow(() -> new NoSuchMethodException(name));
+                .orElse(null);
+            if (method == null) throw new NoSuchMethodException(name);
+            return invoke(method, receiver, args);
+        }
+
+        private static Object invoke(Method method, Object receiver, Object[] args)
+            throws ReflectiveOperationException {
             try {
                 return method.invoke(receiver, args);
             } catch (InvocationTargetException wrapped) {
@@ -342,15 +399,16 @@ public final class VisualConnections {
 
     private static final Class<?> SIDE = ForgeDirection.class;
     private static final Call GET_PART = new Call("getPart", SIDE), GET_FACADES = new Call("getFacadeContainer"),
-        GET_FACADE = new Call("getFacade", SIDE), FACADE_ITEM = new Call("getItem"),
-        FACADE_DAMAGE = new Call("getItemDamage"), GET_COLOR = new Call("getColor"),
+        FACADES_EMPTY = new Call("isEmpty"), GET_FACADE = new Call("getFacade", SIDE),
+        FACADE_ITEM = new Call("getItem"), FACADE_DAMAGE = new Call("getItemDamage"), GET_COLOR = new Call("getColor"),
         CABLE_COLOR = new Call("getCableColor"), CABLE_TYPE = new Call("getCableConnectionType"),
         IS_CONNECTED = new Call("isConnected", SIDE), NEIGHBOUR_CABLE = new Call("getCableConnectionType", SIDE),
         CHANNELS = new Call("getChannelsOnSide"), CHANNEL_TEXTURE = new Call("getChannelTex", int.class, boolean.class);
     private static final Call PIPE_CONNECTIONS = new Call("getConnections"), META_TILE_ID = new Call("getMetaTileID"),
-        PIPE_COLOR = new Call("getColorization"), HAS_COVER = new Call("hasCoverAtSide", SIDE),
-        GET_COVER = new Call("getCoverAtSide", SIDE), COVER_ITEM = new Call("getCoverItemAtSide", SIDE),
-        GT_FACADE = new Call("getFacadeBlock"), GT_FACADE_META = new Call("getFacadeMeta");
+        VALID_COVERS = new Call("getValidCoversMask"), PIPE_COLOR = new Call("getColorization"),
+        HAS_COVER = new Call("hasCoverAtSide", SIDE), GET_COVER = new Call("getCoverAtSide", SIDE),
+        COVER_ITEM = new Call("getCoverItemAtSide", SIDE), GT_FACADE = new Call("getFacadeBlock"),
+        GT_FACADE_META = new Call("getFacadeMeta");
     private static final Call CONDUITS = new Call("getConduits"), BUNDLE_FACADE = new Call("getFacadeId"),
         BUNDLE_FACADE_META = new Call("getFacadeMetadata"), BUNDLE_FACADE_TYPE = new Call("getFacadeType"),
         CONDUIT_ITEM = new Call("createItem"), EXTERNAL = new Call("getExternalConnections"),

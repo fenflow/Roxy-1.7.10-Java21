@@ -61,12 +61,20 @@ public final class LegacyModelInputs {
     }
 
     public static int lightmapTexture() {
-        DynamicTexture texture = cpw.mods.fml.common.ObfuscationReflectionHelper.getPrivateValue(
+        try {
+            return ((DynamicTexture) LightmapField.TEXTURE.get(Minecraft.getMinecraft().entityRenderer))
+                .getGlTextureId();
+        } catch (IllegalAccessException e) {
+            throw new IllegalStateException("Cannot read the client lightmap", e);
+        }
+    }
+
+    private static final class LightmapField {
+
+        static final java.lang.reflect.Field TEXTURE = cpw.mods.fml.relauncher.ReflectionHelper.findField(
             EntityRenderer.class,
-            Minecraft.getMinecraft().entityRenderer,
-            "lightmapTexture",
-            "field_78513_d");
-        return texture.getGlTextureId();
+            cpw.mods.fml.common.ObfuscationReflectionHelper
+                .remapFieldNames(EntityRenderer.class.getName(), "lightmapTexture", "field_78513_d"));
     }
 
     public static ModelSnapshot capture(final Block block, final int metadata) throws Exception {
@@ -420,7 +428,9 @@ public final class LegacyModelInputs {
             tess.setTranslation(-x, -y, -z);
             RenderBlocks renderer = new RenderBlocks(access);
             renderer.renderAllFaces = allFaces;
-            renderer.renderBlockByRenderType(block, x, y, z);
+            if (VisualConnections.isCableBus(block))
+                CableRenderPasses.render(block, () -> renderer.renderBlockByRenderType(block, x, y, z));
+            else renderer.renderBlockByRenderType(block, x, y, z);
             List<?> quads = capture.finish();
             if (quadReader == null) quadReader = CapturedQuadReader.load();
             float[] vertices = new float[quads.size() * 24];

@@ -5,16 +5,23 @@ import static org.lwjgl.opengl.GL45C.*;
 import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Optional;
 
+import net.rasanovum.roxy.legacy.loader.ExternalVoxyLoader;
+import net.rasanovum.roxy.legacy.loader.VoxyRuntime;
 import net.rasanovum.roxy.legacy.shader.ShaderHooks;
 
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
 
+import me.cortex.voxy.client.core.AbstractRenderPipeline;
+import me.cortex.voxy.client.core.NormalRenderPipeline;
 import me.cortex.voxy.client.core.RenderResourceReuse;
 import me.cortex.voxy.client.core.VoxyRenderSystem;
 import me.cortex.voxy.client.core.gl.Capabilities;
 import me.cortex.voxy.client.core.rendering.Viewport;
+import me.cortex.voxy.client.core.rendering.section.backend.mdic.MDICSectionRenderer;
+import me.cortex.voxy.client.core.rendering.util.PrintfDebugUtil;
 
 /** Connects the original renderer to legacy matrices and framebuffer attachments. */
 public final class TerrainRuntime implements AutoCloseable {
@@ -34,6 +41,7 @@ public final class TerrainRuntime implements AutoCloseable {
     private int depthFormat;
     private boolean closed;
     private int frames;
+    private boolean auditedBuiltinRenderer;
     private Viewport<?> preparedViewport;
     private final java.util.concurrent.ThreadPoolExecutor ingestion = new java.util.concurrent.ThreadPoolExecutor(
         1,
@@ -74,6 +82,7 @@ public final class TerrainRuntime implements AutoCloseable {
             // Validate the pack/host contract before Voxy allocates renderer services and geometry.
             ShaderPipelineFactory.prepare();
             renderer = new VoxyRenderSystem(world.engine, world.pool.serviceManager);
+            auditedBuiltinRenderer = auditedBuiltinRenderer(renderer);
             nearSections = new AngelicaSections();
             setupViewport = VoxyRenderSystem.class.getMethod(
                 "setupViewport",
@@ -83,6 +92,39 @@ public final class TerrainRuntime implements AutoCloseable {
                 double.class,
                 double.class,
                 double.class);
+        }
+    }
+
+    private static boolean auditedBuiltinRenderer(VoxyRenderSystem renderer) {
+        // ExternalVoxyLoader verifies this digest before loading any engine bytes. Re-audit GL binds for each release.
+        if (!(renderer.getClass()
+            .getClassLoader() instanceof ExternalVoxyLoader)
+            || !"7f8226cf64a4f5dc064e1075965714b718ac5f42fb28f826135a37c64e66e10b".equals(VoxyRuntime.SUPPORTED_SHA256)
+            || ShaderPipelineFactory.current != null
+            || PrintfDebugUtil.ENABLE_PRINTF_DEBUGGING) return false;
+        try {
+            var pipelineField = VoxyRenderSystem.class.getDeclaredField("pipeline");
+            pipelineField.setAccessible(true);
+            Object pipeline = pipelineField.get(renderer);
+            if (pipeline == null || pipeline.getClass() != NormalRenderPipeline.class) return false;
+            var backendField = AbstractRenderPipeline.class.getDeclaredField("sectionRenderer");
+            backendField.setAccessible(true);
+            Object backend = backendField.get(pipeline);
+            if (backend == null || backend.getClass() != MDICSectionRenderer.class) return false;
+            // Iris may have a host pipeline even when Voxy's normal renderer was selected.
+            Class<?> iris = Class.forName("net.coderbot.iris.Iris", false, ShaderHooks.class.getClassLoader());
+            if (((Optional<?>) iris.getMethod("getCurrentPack")
+                .invoke(null)).isPresent()) return false;
+            Object manager = iris.getMethod("getPipelineManager")
+                .invoke(null);
+            Object host = manager.getClass()
+                .getMethod("getPipelineNullable")
+                .invoke(manager);
+            return host == null || host.getClass()
+                .getName()
+                .equals("net.coderbot.iris.pipeline.FixedFunctionWorldRenderingPipeline");
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unknown) {
+            return false;
         }
     }
 
@@ -231,7 +273,7 @@ public final class TerrainRuntime implements AutoCloseable {
     public void render(float[] projection, float[] view, double x, double y, double z, int distance, float partialTick)
         throws Exception {
         if (renderer == null || closed) return;
-        try (GlStateScope ignored = new GlStateScope()) {
+        try (GlStateScope ignored = new GlStateScope(auditedBuiltinRenderer && ShaderPipelineFactory.current == null)) {
             int incomingStencilMask = glGetInteger(GL_STENCIL_WRITEMASK);
             boolean incomingDepthMask = glGetBoolean(GL_DEPTH_WRITEMASK);
             int incomingBlendEquation = glGetInteger(GL_BLEND_EQUATION_RGB);

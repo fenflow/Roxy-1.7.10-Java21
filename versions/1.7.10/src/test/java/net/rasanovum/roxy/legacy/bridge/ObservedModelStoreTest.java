@@ -3,9 +3,12 @@ package net.rasanovum.roxy.legacy.bridge;
 import static org.junit.Assert.*;
 
 import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
+import java.util.UUID;
 
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.util.IIcon;
@@ -166,5 +169,64 @@ public class ObservedModelStoreTest {
         try (java.util.stream.Stream<Path> entries = Files.list(database.resolve("observed-models"))) {
             assertEquals(1, entries.count());
         }
+    }
+
+    @Test
+    public void appearanceWritesShareOneLogAndImmediateAndReopenedReadsUseTheLatestGeometry() throws Exception {
+        Path database = temporary.getRoot()
+            .toPath();
+        Atlas atlas = new Atlas(0);
+        String[] variants = new String[256];
+        try (ObservedModelStore store = new ObservedModelStore(database, atlas)) {
+            for (int i = 0; i < variants.length; i++) {
+                variants[i] = BLOCK + "#" + UUID.randomUUID();
+                ModelSnapshot snapshot = atlas.model();
+                snapshot.vertices[0] = i;
+                store.put(variants[i], i, snapshot);
+                assertEquals(i, store.get(variants[i], i).vertices[0], 0);
+            }
+            ModelSnapshot replacement = atlas.model();
+            replacement.vertices[0] = 1000;
+            store.put(variants[7], 7, replacement);
+            assertEquals(1000, store.get(variants[7], 7).vertices[0], 0);
+        }
+        try (ObservedModelStore store = new ObservedModelStore(database, new Atlas(64))) {
+            for (int i = 0; i < variants.length; i++)
+                assertEquals(i == 7 ? 1000 : i, store.get(variants[i], i).vertices[0], 0);
+        }
+        try (java.util.stream.Stream<Path> files = Files.list(database.resolve("observed-models"))) {
+            assertEquals(2, files.count()); // data and writer lock
+        }
+    }
+
+    @Test
+    public void earlierIndividualAppearanceFilesRemainReadableUntilASuccessfulReplacement() throws Exception {
+        Path database = temporary.getRoot()
+            .toPath();
+        String variant = BLOCK + "#" + UUID.randomUUID();
+        UUID key = UUID.nameUUIDFromBytes((variant + "\t0").getBytes(StandardCharsets.UTF_8));
+        Path legacy = Files.createDirectory(database.resolve("observed-models"))
+            .resolve(key + ".model");
+        try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(legacy))) {
+            out.writeInt(0x524d3101);
+            out.writeUTF(variant);
+            out.writeInt(0);
+            out.writeBoolean(false);
+            out.writeBoolean(true);
+            out.writeByte(6);
+            out.writeInt(0xffffff);
+            out.writeShort(0);
+            out.writeInt(0);
+        }
+        Atlas atlas = new Atlas(0);
+        try (ObservedModelStore store = new ObservedModelStore(database, atlas)) {
+            assertEquals(6, store.get(variant, 0).emission);
+            store.put(variant, 0, atlas.model());
+            assertEquals(4, store.get(variant, 0).emission);
+        }
+        try (ObservedModelStore store = new ObservedModelStore(database, atlas)) {
+            assertEquals(4, store.get(variant, 0).emission);
+        }
+        assertTrue(Files.isRegularFile(legacy));
     }
 }

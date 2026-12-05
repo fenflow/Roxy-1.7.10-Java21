@@ -1,8 +1,12 @@
 package net.rasanovum.roxy.legacy.modern;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Method;
 import java.util.Collection;
 
+import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import me.cortex.voxy.client.core.rendering.ChunkBoundRenderer;
 
@@ -12,8 +16,7 @@ public final class AngelicaSections {
     private final Method instance;
     private final Method manager;
     private final Method sections;
-    private final Method built;
-    private final Method x, y, z;
+    private final MethodHandle built, position;
     private LongOpenHashSet previous = new LongOpenHashSet();
     private LongOpenHashSet next = new LongOpenHashSet();
 
@@ -24,23 +27,39 @@ public final class AngelicaSections {
         instance = renderer.getMethod("getInstanceOrNull");
         manager = renderer.getMethod("getRenderSectionManager");
         sections = managerType.getMethod("getAllRenderSections");
-        built = section.getMethod("isBuilt");
-        x = section.getMethod("getChunkX");
-        y = section.getMethod("getChunkY");
-        z = section.getMethod("getChunkZ");
+        // Both hosts pack X/Z/Y into the same 22/22/20-bit layout. Primitive handles avoid boxing
+        // each coordinate and creating reflection argument arrays for every section in every frame.
+        MethodHandles.Lookup lookup = MethodHandles.publicLookup();
+        built = lookup.findVirtual(section, "isBuilt", MethodType.methodType(boolean.class))
+            .asType(MethodType.methodType(boolean.class, Object.class));
+        position = lookup.findVirtual(section, "positionAsLong", MethodType.methodType(long.class))
+            .asType(MethodType.methodType(long.class, Object.class));
     }
 
     public void sync(ChunkBoundRenderer bounds) throws ReflectiveOperationException {
         next.clear();
         Object renderer = instance.invoke(null);
         Object sectionManager = renderer == null ? null : manager.invoke(renderer);
-        if (sectionManager != null) for (Object section : (Collection<?>) sections.invoke(sectionManager)) {
-            if (!(Boolean) built.invoke(section)) continue;
-            int sx = (Integer) x.invoke(section), sy = (Integer) y.invoke(section), sz = (Integer) z.invoke(section);
-            next.add(((long) (sx & 0x3fffff) << 42) | ((long) (sz & 0x3fffff) << 20) | (sy & 0xfffffL));
+        if (sectionManager != null) {
+            Collection<?> active = (Collection<?>) sections.invoke(sectionManager);
+            try {
+                for (Object section : active) {
+                    if ((boolean) built.invokeExact(section)) next.add((long) position.invokeExact(section));
+                }
+            } catch (RuntimeException | Error failure) {
+                throw failure;
+            } catch (Throwable failure) {
+                throw new ReflectiveOperationException(failure);
+            }
         }
-        for (long pos : previous) if (!next.contains(pos)) bounds.removeSection(pos);
-        for (long pos : next) if (!previous.contains(pos)) bounds.addSection(pos);
+        for (LongIterator it = previous.iterator(); it.hasNext();) {
+            long pos = it.nextLong();
+            if (!next.contains(pos)) bounds.removeSection(pos);
+        }
+        for (LongIterator it = next.iterator(); it.hasNext();) {
+            long pos = it.nextLong();
+            if (!previous.contains(pos)) bounds.addSection(pos);
+        }
         LongOpenHashSet spare = previous;
         previous = next;
         next = spare;

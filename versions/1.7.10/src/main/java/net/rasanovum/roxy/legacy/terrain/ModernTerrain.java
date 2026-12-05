@@ -47,6 +47,7 @@ import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 
 /** Experimental client lifecycle for the actual external Voxy renderer. */
 public final class ModernTerrain implements IResourceManagerReloadListener {
@@ -69,6 +70,12 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
     private final CaptureQueue<ObservedChunk> queue = new CaptureQueue<ObservedChunk>();
     private final Map<Long, Long> captured = new java.util.concurrent.ConcurrentHashMap<Long, Long>();
     private final Map<Long, Integer> dirty = new LinkedHashMap<Long, Integer>();
+    // Keep only sections that have needed live updates. 256 packed sections occupy at most 8 MiB.
+    private final Long2ObjectLinkedOpenHashMap<RecentSection> recent = new Long2ObjectLinkedOpenHashMap<RecentSection>();
+    private PendingCapture active;
+    private boolean preferChanges = true;
+    private long captureTimeThisFrame;
+    private static final long FRAME_CAPTURE_NANOS = 6_000_000L;
     private final WorldChanges changes = new WorldChanges(this);
     private long ticks;
     private int sections;
@@ -242,19 +249,36 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
             if (++ticks % 5 == 1) {
                 scan();
             }
-            long begin = System.nanoTime();
-            for (int count = 0; count < 128 && System.nanoTime() - begin < 6000000; count++) {
-                if (!observedModels.hasWriteCapacity() || (Integer) ingestCapacity.invoke(runtime) == 0) break;
-                // Reserve half the budget for newly observed terrain even during heavy block updates.
-                if (count % 2 == 0 && captureChanged()) continue;
-                CaptureQueue.Work<ObservedChunk> work = queue.poll();
-                if (work == null) break;
-                capture(work.value, work.section);
-                sections++;
-                if (work.last) captured.put(work.key, ticks);
+            if (captureTimeThisFrame < FRAME_CAPTURE_NANOS) {
+                long begin = System.nanoTime();
+                captureUntil(begin + FRAME_CAPTURE_NANOS - captureTimeThisFrame);
+                captureTimeThisFrame += System.nanoTime() - begin;
             }
         } catch (Exception | LinkageError error) {
             fail(error);
+        }
+    }
+
+    private void captureUntil(long deadline) throws Exception {
+        for (int count = 0; count < 128 && System.nanoTime() < deadline; count++) {
+            if (!observedModels.hasWriteCapacity() || (Integer) ingestCapacity.invoke(runtime) == 0) return;
+            if (active == null) {
+                if (preferChanges) active = takeChanged();
+                if (active == null) {
+                    CaptureQueue.Work<ObservedChunk> work = queue.poll();
+                    if (work != null) active = new PendingCapture(work.value, work.section, false, work.last);
+                    else if (!preferChanges) active = takeChanged();
+                }
+                if (active == null) return;
+                preferChanges = !active.update;
+            }
+            if (!capture(active, deadline)) return;
+            if (active.last && !queue.contains(active.key)
+                && world.getChunkFromChunkCoords(active.source.chunk.xPosition, active.source.chunk.zPosition)
+                    == active.source.chunk)
+                captured.put(active.key, ticks);
+            active = null;
+            sections++;
         }
     }
 
@@ -266,7 +290,7 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
         int expandedLastY = Math.min(15, (int) (((long) maxY + 1) >> 4));
         if (expandedFirstY > expandedLastY) return;
         synchronized (dirty) {
-            long padding = contextBorders.isEmpty() ? 0 : 1;
+            long padding = contextBorders.isEmpty() && active == null ? 0 : 1;
             int fromX = (int) ((minX - padding) >> 4), toX = (int) ((maxX + padding) >> 4);
             int fromZ = (int) ((minZ - padding) >> 4), toZ = (int) ((maxZ + padding) >> 4);
             for (int z = fromZ; z <= toZ; z++) {
@@ -276,14 +300,41 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
                     long key = LodChunk.key(x, z);
                     int mask = ObservedChunk
                         .changedSections(contextBorders.get(key), dx, dz, firstY, lastY, expandedFirstY, expandedLastY);
-                    if (mask != 0) markSections(key, mask);
+                    // The active section has not published all its border dependencies yet.
+                    if (active != null && active.key == key
+                        && active.sy >= expandedFirstY
+                        && active.sy <= expandedLastY) mask |= 1 << active.sy;
+                    if (mask != 0) {
+                        // Account for neighboring light samples, connections and diagonal texture rules.
+                        // Uncached sections still go through a complete capture.
+                        for (int bits = mask; bits != 0; bits &= bits - 1) {
+                            int sy = Integer.numberOfTrailingZeros(bits);
+                            RecentSection section = recent.get(sectionKey(x, sy, z));
+                            if (section != null && section.changed != SectionCapture.FULL) {
+                                SectionCapture.Region area = new SectionCapture.Region(
+                                    minX - x * 16 - 1,
+                                    Math.max(-1, minY) - sy * 16 - 1,
+                                    minZ - z * 16 - 1,
+                                    maxX - x * 16 + 1,
+                                    Math.min(256, maxY) - sy * 16 + 1,
+                                    maxZ - z * 16 + 1);
+                                section.changed = section.changed == null ? area : section.changed.union(area);
+                            }
+                        }
+                        markSections(key, mask);
+                    }
                 }
             }
         }
     }
 
     private void markSections(long key, int mask) {
-        if (queue.changed(key, mask) || !captured.containsKey(key)) return;
+        if (queue.changed(key, mask)) return;
+        if (!captured.containsKey(key)) {
+            // poll() has removed the last section from the queue while it is still being captured.
+            if (active != null && active.key == key) queue.offer(key, active.source, mask, mask);
+            return;
+        }
         Integer previous = dirty.get(key);
         if (previous != null || dirty.size() < 4096) dirty.put(key, mask | (previous == null ? 0 : previous));
     }
@@ -297,20 +348,31 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
                 int slot = 4 + dx + dz * 3;
                 // A replacement packet may change a previously visible neighbor as well as supply missing data.
                 int mask = ObservedChunk.changedSections(contextBorders.get(key), dx, dz, 0, 15, 0, 15);
+                if (active != null && active.key == key) mask |= 1 << active.sy;
                 if (missing != null) {
                     mask |= missing[slot];
                     missing[slot] = 0;
                 }
-                if (mask != 0) markSections(key, mask);
+                if (mask != 0) {
+                    for (int bits = mask; bits != 0; bits &= bits - 1) {
+                        RecentSection section = recent.get(
+                            sectionKey(
+                                chunk.xPosition - dx,
+                                Integer.numberOfTrailingZeros(bits),
+                                chunk.zPosition - dz));
+                        if (section != null) section.changed = SectionCapture.FULL;
+                    }
+                    markSections(key, mask);
+                }
             }
         }
     }
 
-    private boolean captureChanged() throws Exception {
+    private PendingCapture takeChanged() {
         long key;
         int sy;
         synchronized (dirty) {
-            if (dirty.isEmpty()) return false;
+            if (dirty.isEmpty()) return null;
             Map.Entry<Long, Integer> entry = dirty.entrySet()
                 .iterator()
                 .next();
@@ -322,13 +384,10 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
         }
         int x = (int) (key >> 32), z = (int) key;
         if (!world.getChunkProvider()
-            .chunkExists(x, z)) return true;
+            .chunkExists(x, z)) return null;
         Chunk chunk = world.getChunkFromChunkCoords(x, z);
-        if (!(chunk instanceof EmptyChunk)) {
-            capture(new ObservedChunk(chunk, world), sy);
-            sections++;
-        }
-        return true;
+        return chunk instanceof EmptyChunk ? null
+            : new PendingCapture(new ObservedChunk(chunk, world), sy, true, false);
     }
 
     private void scan() {
@@ -340,7 +399,8 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
                 if (Math.max(Math.abs(x), Math.abs(z)) != ring) continue;
                 long key = LodChunk.key(cx + x, cz + z);
                 Long last = captured.get(key);
-                if (queue.contains(key) || last != null
+                if (queue.contains(key) || (active != null && active.key == key)
+                    || last != null
                     || !world.getChunkProvider()
                         .chunkExists(cx + x, cz + z))
                     continue;
@@ -362,15 +422,14 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
     public static void chunkReceived(Chunk chunk) {
         ModernTerrain terrain = INSTANCE;
         if (terrain.runtime == null || chunk.worldObj != terrain.world) return;
+        long key = LodChunk.key(chunk.xPosition, chunk.zPosition);
+        if (terrain.active != null && terrain.active.key == key) terrain.active = null;
+        terrain.forgetSections(chunk);
         terrain.neighborArrived(chunk);
         int preferred = 0;
         net.minecraft.world.chunk.storage.ExtendedBlockStorage[] storage = chunk.getBlockStorageArray();
         for (int sy = 0; sy < 16; sy++) if (storage[sy] != null && !storage[sy].isEmpty()) preferred |= 1 << sy;
-        terrain.queue.offer(
-            LodChunk.key(chunk.xPosition, chunk.zPosition),
-            new ObservedChunk(chunk, terrain.world),
-            65535,
-            preferred);
+        terrain.queue.offer(key, new ObservedChunk(chunk, terrain.world), 65535, preferred);
     }
 
     @SubscribeEvent
@@ -387,17 +446,72 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
                 missingBorders.remove(key);
             }
             captured.remove(key);
+            forgetSections(event.getChunk());
         }
     }
 
-    private void capture(ObservedChunk observed, int sy) throws Exception {
-        observed.prepare();
+    private void forgetSections(Chunk chunk) {
+        synchronized (dirty) {
+            for (int sy = 0; sy < 16; sy++) recent.remove(sectionKey(chunk.xPosition, sy, chunk.zPosition));
+        }
+    }
+
+    private static long sectionKey(int cx, int sy, int cz) {
+        return ((long) cx << 32) | (((long) cz & 0xfffffffL) << 4) | sy;
+    }
+
+    private static final class RecentSection {
+
+        final Chunk chunk;
+        long[] data;
+        SectionCapture.Region changed;
+
+        RecentSection(Chunk chunk, long[] data) {
+            this.chunk = chunk;
+            this.data = data;
+        }
+    }
+
+    private final class PendingCapture {
+
+        final ObservedChunk source;
+        final int sy;
+        final long key, section;
+        final boolean update, last;
+        final SectionCapture cells;
+
+        PendingCapture(ObservedChunk source, int sy, boolean update, boolean last) {
+            this.source = source;
+            this.sy = sy;
+            this.update = update;
+            this.last = last;
+            key = LodChunk.key(source.chunk.xPosition, source.chunk.zPosition);
+            section = sectionKey(source.chunk.xPosition, sy, source.chunk.zPosition);
+            synchronized (dirty) {
+                RecentSection prior = recent.getAndMoveToLast(section);
+                if (prior != null && prior.chunk != source.chunk) {
+                    recent.remove(section);
+                    prior = null;
+                }
+                cells = new SectionCapture(
+                    prior != null && update ? prior.changed : null,
+                    prior == null ? null : prior.data);
+                if (prior != null) prior.changed = null;
+            }
+            source.prepare();
+        }
+    }
+
+    private boolean capture(PendingCapture work, long deadline) throws Exception {
+        ObservedChunk observed = work.source;
+        int sy = work.sy;
         Chunk chunk = observed.chunk;
-        long[] data = new long[4096];
+        SectionCapture cells = work.cells;
         boolean empty = chunk.getBlockStorageArray()[sy] == null;
-        for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++) {
+        do {
+            int x = cells.x, z = cells.z;
             int wx = chunk.xPosition * 16 + x, wz = chunk.zPosition * 16 + z;
-            int biome = observed.biomes[x + z * 16].biomeID;
+            int biome = observed.getBiomeGenForCoords(wx, wz).biomeID;
             Integer biomeId = biomes.get(biome);
             if (biomeId == null) {
                 biomeId = (Integer) registerBiome.invoke(runtime, biome);
@@ -409,10 +523,8 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
                     biomeId,
                     observed.light(EnumSkyBlock.Sky, wx, sy * 16, wz),
                     observed.light(EnumSkyBlock.Block, wx, sy * 16, wz));
-                for (int y = 0; y < 16; y++) data[x + 16 * (z + 16 * y)] = air;
-                continue;
-            }
-            for (int y = 0; y < 16; y++) {
+                for (int y = cells.region.minY; y <= cells.region.maxY; y++) cells.put(x + 16 * (z + 16 * y), air);
+            } else for (int y = cells.region.minY; y <= cells.region.maxY; y++) {
                 int wy = sy * 16 + y;
                 Block block = chunk.getBlock(x, wy, z);
                 int id = 0;
@@ -450,14 +562,28 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
                             observed.light(EnumSkyBlock.Block, wx + offset[0], wy + offset[1], wz + offset[2]));
                     }
                 }
-                data[x + 16 * (z + 16 * y)] = LegacyMapper.pack(id, biomeId, sky, light);
+                cells.put(x + 16 * (z + 16 * y), LegacyMapper.pack(id, biomeId, sky, light));
+            }
+            if (!cells.advanceColumn()) break;
+            if (System.nanoTime() >= deadline) return false;
+        } while (true);
+        recordBorders(observed, sy, cells.region != SectionCapture.FULL);
+        long[] data = cells.changedData();
+        if (data != null) {
+            ingest.invoke(runtime, chunk.xPosition, sy, chunk.zPosition, data);
+            synchronized (dirty) {
+                RecentSection prior = recent.get(work.section);
+                if (prior != null && prior.chunk == chunk) prior.data = data;
+                else if (work.update && world.getChunkFromChunkCoords(chunk.xPosition, chunk.zPosition) == chunk) {
+                    if (recent.size() >= 256) recent.removeFirst();
+                    recent.put(work.section, new RecentSection(chunk, data));
+                }
             }
         }
-        recordBorders(observed, sy);
-        ingest.invoke(runtime, chunk.xPosition, sy, chunk.zPosition, data);
+        return true;
     }
 
-    private void recordBorders(ObservedChunk observed, int sy) {
+    private void recordBorders(ObservedChunk observed, int sy, boolean partial) {
         Chunk chunk = observed.chunk;
         long key = LodChunk.key(chunk.xPosition, chunk.zPosition);
         synchronized (dirty) {
@@ -468,7 +594,7 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
                 .chunkExists(chunk.xPosition, chunk.zPosition)
                 || world.getChunkFromChunkCoords(chunk.xPosition, chunk.zPosition) != chunk) return;
             if (borders == null && observed.contextBorders != 0) contextBorders.put(key, borders = new int[16]);
-            if (borders != null) borders[sy] = observed.contextBorders;
+            if (borders != null) borders[sy] = (partial ? borders[sy] : 0) | observed.contextBorders;
             if (observed.missingNeighbors != 0) {
                 int[] missing = missingBorders.computeIfAbsent(key, ignored -> new int[9]);
                 for (int bit = observed.missingNeighbors; bit != 0; bit &= bit - 1)
@@ -564,7 +690,10 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
     @SubscribeEvent
     public void renderTick(TickEvent.RenderTickEvent event) {
         ShaderHooks.partialTick = event.renderTickTime;
-        if (event.phase == TickEvent.Phase.START) renderedThisFrame = false;
+        if (event.phase == TickEvent.Phase.START) {
+            renderedThisFrame = false;
+            captureTimeThisFrame = 0;
+        }
     }
 
     public static void beforeWorldEffects(float partialTicks) {
@@ -642,6 +771,13 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
 
     private void stop(boolean preserveObservations) {
         if (world != null) world.removeWorldAccess(changes);
+        if (active != null && preserveObservations && !queue.changed(active.key, 1 << active.sy))
+            queue.offer(active.key, active.source, 1 << active.sy, 1 << active.sy);
+        active = null;
+        captureTimeThisFrame = 0;
+        synchronized (dirty) {
+            recent.clear();
+        }
         try {
             if (runtime != null && close != null) close.invoke(runtime);
         } catch (Exception error) {

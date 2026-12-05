@@ -82,6 +82,10 @@ public class VisualConnectionsTest {
         Pipe pipe = new Pipe();
         pipe.mask = (byte) EAST.flag;
         String bare = VisualConnections.pipe(pipe);
+        assertEquals(
+            java.util.UUID.nameUUIDFromBytes(("gt:0:0:" + EAST.flag).getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                .toString(),
+            bare);
         pipe.mask |= 64;
         assertNotEquals(bare, VisualConnections.pipe(pipe));
         pipe.mask = (byte) EAST.flag;
@@ -90,6 +94,9 @@ public class VisualConnectionsTest {
         pipe.dye = 0;
         pipe.type++;
         assertNotEquals(bare, VisualConnections.pipe(pipe));
+        pipe.type = 0;
+        assertEquals(bare, VisualConnections.pipe(pipe));
+        assertSame(VisualConnections.pipe(pipe), VisualConnections.pipe(pipe));
         assertNull(VisualConnections.pipe(new TileEntity()));
     }
 

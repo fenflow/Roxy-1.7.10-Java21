@@ -103,6 +103,31 @@ final class VoxyPlatformPatch {
         return mapped == null ? name : mapped.replace('/', '.');
     }
 
+    static String mapConstant(String value) {
+        String mapped = TYPES.get(value);
+        if (mapped != null) return mapped;
+        StringBuilder result = null;
+        int copied = 0;
+        for (int start = value.indexOf('L'); start >= 0; start = value.indexOf('L', start + 1)) {
+            int name = start + 1;
+            if (!(value.startsWith("net/", name) || value.startsWith("me/", name) || value.startsWith("com/", name)))
+                continue;
+            int end = name;
+            while (end < value.length() && value.charAt(end) != ';' && value.charAt(end) != '<') end++;
+            if (end == value.length()) break;
+            mapped = TYPES.get(value.substring(name, end));
+            if (mapped == null) continue;
+            if (result == null) result = new StringBuilder(value.length() + 32);
+            result.append(value, copied, name)
+                .append(mapped);
+            copied = end;
+            start = end - 1;
+        }
+        return result == null ? value
+            : result.append(value, copied, value.length())
+                .toString();
+    }
+
     static byte[] apply(byte[] source) throws IOException {
         DataInputStream in = new DataInputStream(new ByteArrayInputStream(source));
         ByteArrayOutputStream bytes = new ByteArrayOutputStream(source.length + 512);
@@ -118,13 +143,7 @@ final class VoxyPlatformPatch {
             out.writeByte(tag);
             switch (tag) {
                 case 1:
-                    String value = in.readUTF();
-                    for (Map.Entry<String, String> entry : TYPES.entrySet()) {
-                        if (value.equals(entry.getKey())) value = entry.getValue();
-                        else value = value.replace("L" + entry.getKey() + ";", "L" + entry.getValue() + ";")
-                            .replace("L" + entry.getKey() + "<", "L" + entry.getValue() + "<");
-                    }
-                    out.writeUTF(value);
+                    out.writeUTF(mapConstant(in.readUTF()));
                     break;
                 case 3:
                 case 4:

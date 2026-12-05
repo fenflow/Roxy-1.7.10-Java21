@@ -20,6 +20,59 @@ import com.google.common.hash.Hashing;
 
 public class ConnectedTexturesTest {
 
+    @Test
+    public void cachedSpriteEncodingKeepsTheExistingMurmurKeyAcrossCacheCollisions() {
+        // "Aa" and "BB" have the same String hash. Include non-ASCII and unpaired UTF-16 code units.
+        for (String name : new String[] { "Aa", "BB", "Aa", "mod:\u0394\ud800", "" }) {
+            for (int prefix = 0; prefix < 16; prefix++) {
+                Hasher old = Hashing.murmur3_128()
+                    .newHasher(),
+                    cached = Hashing.murmur3_128()
+                        .newHasher();
+                for (int i = 0; i < prefix; i++) {
+                    old.putByte((byte) i);
+                    cached.putByte((byte) i);
+                }
+                assertEquals(
+                    old.putInt(name.length())
+                        .putUnencodedChars(name)
+                        .putInt(17)
+                        .hash(),
+                    cached.putBytes(ConnectedTextures.encodedName(name))
+                        .putInt(17)
+                        .hash());
+            }
+        }
+    }
+
+    @Test
+    public void chiselQuadrantCacheTracksFullMetadataAndFrontLayerAndBypassesSpecialNeighbors() {
+        Block center = new Block(Material.rock) {}, other = new Block(Material.rock) {};
+        Block[] special = { other };
+        int[] neighborMeta = { 513 };
+        IBlockAccess access = (IBlockAccess) Proxy.newProxyInstance(
+            getClass().getClassLoader(),
+            new Class<?>[] { IBlockAccess.class },
+            (proxy, method, args) -> {
+                if (method.getName()
+                    .equals("getBlockMetadata")) return neighborMeta[0];
+                int x = (Integer) args[0], y = (Integer) args[1], z = (Integer) args[2];
+                if (x == 1 && y == -1 && z == 1) return center;
+                return x == -1 && y == 1 && z == 1 ? special[0] : other;
+            });
+        int joined = ConnectedTextures.chiselNeighborhood(center, 513, access, 0, 0, 0, String.class, Number.class);
+        assertEquals(1, Integer.bitCount(joined));
+        neighborMeta[0] = 1;
+        assertEquals(0, ConnectedTextures.chiselNeighborhood(center, 513, access, 0, 0, 0, String.class, Number.class));
+        special[0] = center;
+        assertEquals(
+            -1,
+            ConnectedTextures.chiselNeighborhood(center, 513, access, 0, 0, 0, center.getClass(), Number.class));
+        assertEquals(
+            -1,
+            ConnectedTextures.chiselNeighborhood(center, 513, access, 0, 0, 0, String.class, center.getClass()));
+    }
+
     @After
     public void clearResourceCache() {
         ConnectedTextures.clear();

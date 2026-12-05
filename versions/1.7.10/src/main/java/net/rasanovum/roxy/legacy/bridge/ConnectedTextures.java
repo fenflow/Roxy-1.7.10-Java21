@@ -3,6 +3,9 @@ package net.rasanovum.roxy.legacy.bridge;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,8 +28,12 @@ public final class ConnectedTextures {
 
     private static final int PACK = 1, CHISEL_ICONS = 2, CHISEL_QUADRANTS = 4, EXTRA_UTILITIES = 8, FUSED_QUARTZ = 16;
     private static final Map<Block, Modes> modes = new IdentityHashMap<Block, Modes>();
+    private static Block lastBlock;
+    private static Modes lastModes;
     private static final Map<IIcon, int[]> subTextures = new IdentityHashMap<IIcon, int[]>();
     private static final Class<?> chiselBlock = optional("team.chisel.ctmlib.ICTMBlock");
+    private static final Class<?> chiselFacade = optional("com.cricketcraft.chisel.api.IFacade");
+    private static final Class<?> chiselConnectable = optional("com.cricketcraft.chisel.api.IConnectable");
     private static final Class<?> virtualIcon = optional("team.chisel.ctmlib.TextureSubmap$TextureVirtual");
     private static final Class<?> variation = optional("com.cricketcraft.chisel.api.carving.IVariationInfo");
     private static final Class<?> extraIcon = optional("com.rwtema.extrautils.block.IconConnectedTexture");
@@ -34,14 +41,24 @@ public final class ConnectedTextures {
     private static PackRules pack;
     private static Quartz quartz;
     private static Method chiselIndices;
+    private static Field disableObscuredFaces;
     private static Object chisel;
+    private static final int[] chiselKeys = new int[2048];
+    private static final int[][] chiselQuads = new int[chiselKeys.length][];
+    private static final String[] spriteNames = new String[512];
+    private static final byte[][] encodedNames = new byte[spriteNames.length][];
     private static Field parentIcon;
 
     private ConnectedTextures() {}
 
     public static void clear() {
         modes.clear();
+        lastBlock = null;
+        lastModes = null;
         subTextures.clear();
+        Arrays.fill(chiselQuads, null);
+        Arrays.fill(spriteNames, null);
+        Arrays.fill(encodedNames, null);
         pack = null;
         quartz = null;
     }
@@ -91,8 +108,13 @@ public final class ConnectedTextures {
     }
 
     private static int mode(Block block, int meta) {
-        Modes values = modes.get(block);
-        if (values == null) modes.put(block, values = new Modes());
+        Modes values = lastModes;
+        if (lastBlock != block) {
+            values = modes.get(block);
+            if (values == null) modes.put(block, values = new Modes());
+            lastModes = values;
+            lastBlock = block;
+        }
         boolean common = (meta & ~15) == 0;
         int cached = common ? values.common[meta] : values.extended == null ? 0 : values.extended.get(meta);
         if (cached != 0) return cached - 1;
@@ -150,6 +172,37 @@ public final class ConnectedTextures {
                 // layer in front of the face. It also recognizes face-specific CoFH facades.
                 extraConnections(hash, block, metadata, world, x, y, z);
             }
+            int neighborhood = -1;
+            if ((mode & CHISEL_QUADRANTS) != 0) {
+                if (chisel == null) {
+                    Class<?> ctm = Class.forName("team.chisel.ctmlib.CTM");
+                    chiselIndices = ctm
+                        .getMethod("getSubmapIndices", IBlockAccess.class, int.class, int.class, int.class, int.class);
+                    chiselIndices.setAccessible(true);
+                    try {
+                        disableObscuredFaces = ctm.getField("disableObscuredFaceCheckConfig");
+                        disableObscuredFaces.setAccessible(true);
+                    } catch (NoSuchFieldException otherChiselVersion) {
+                        disableObscuredFaces = null;
+                    }
+                    chisel = ctm.getMethod("getInstance")
+                        .invoke(null);
+                }
+                if (world != null && disableObscuredFaces != null
+                    && chiselFacade != null
+                    && chiselConnectable != null) {
+                    neighborhood = chiselNeighborhood(
+                        world.getBlock(x, y, z),
+                        world.getBlockMetadata(x, y, z),
+                        world,
+                        x,
+                        y,
+                        z,
+                        chiselFacade,
+                        chiselConnectable);
+                    if (neighborhood >= 0 && disableObscuredFaces.getBoolean(null)) neighborhood |= 1 << 27;
+                }
+            }
             for (ForgeDirection side : ForgeDirection.VALID_DIRECTIONS) {
                 int face = side.ordinal();
                 boolean visible = (visibleFaces & (1 << face)) != 0;
@@ -163,19 +216,7 @@ public final class ConnectedTextures {
                     putIcon(hash, icon);
                 }
                 if (visible && (mode & CHISEL_QUADRANTS) != 0) {
-                    if (chisel == null) {
-                        Class<?> ctm = Class.forName("team.chisel.ctmlib.CTM");
-                        chiselIndices = ctm.getMethod(
-                            "getSubmapIndices",
-                            IBlockAccess.class,
-                            int.class,
-                            int.class,
-                            int.class,
-                            int.class);
-                        chisel = ctm.getMethod("getInstance")
-                            .invoke(null);
-                    }
-                    int[] parts = (int[]) chiselIndices.invoke(chisel, world, x, y, z, face);
+                    int[] parts = quadrants(world, x, y, z, face, neighborhood);
                     for (int part : parts) hash.putInt(part);
                 }
             }
@@ -185,6 +226,38 @@ public final class ConnectedTextures {
             propagateFatal(failure);
             return "";
         }
+    }
+
+    /**
+     * Chisel tests eight in-plane neighbors per face and the cells directly in front of them. For ordinary
+     * neighbors equality of block and metadata is the only input. A facade or IConnectable can consult arbitrary
+     * world state and must run the native selector at this location.
+     */
+    static int chiselNeighborhood(Block block, int meta, IBlockAccess world, int x, int y, int z, Class<?> facade,
+        Class<?> connectable) {
+        int bits = 0, bit = 1;
+        for (int dy = -1; dy <= 1; dy++) for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++, bit <<= 1) {
+            if ((dx | dy | dz) == 0) continue;
+            int nx = x + dx, ny = y + dy, nz = z + dz;
+            Block neighbor = world.getBlock(nx, ny, nz);
+            if (facade.isInstance(neighbor) || connectable.isInstance(neighbor)) return -1;
+            if (neighbor != null && neighbor.equals(block) && world.getBlockMetadata(nx, ny, nz) == meta) bits |= bit;
+        }
+        return bits;
+    }
+
+    private static int[] quadrants(IBlockAccess world, int x, int y, int z, int face, int neighborhood)
+        throws ReflectiveOperationException {
+        if (neighborhood < 0) return (int[]) chiselIndices.invoke(chisel, world, x, y, z, face);
+        int key = neighborhood | face << 28;
+        int slot = it.unimi.dsi.fastutil.HashCommon.mix(key) & (chiselKeys.length - 1);
+        int[] parts = chiselQuads[slot];
+        if (parts == null || chiselKeys[slot] != key) {
+            parts = (int[]) chiselIndices.invoke(chisel, world, x, y, z, face);
+            chiselQuads[slot] = parts;
+            chiselKeys[slot] = key;
+        }
+        return parts;
     }
 
     /** Ender IO supplies a custom metadata matcher to EnderCore (clear glass, fused quartz and framed variants). */
@@ -265,8 +338,7 @@ public final class ConnectedTextures {
 
     private static void putIcon(Hasher hash, IIcon icon) throws ReflectiveOperationException {
         String name = icon == null ? "" : icon.getIconName();
-        hash.putInt(name.length())
-            .putUnencodedChars(name);
+        hash.putBytes(encodedName(name));
         if (icon == null || icon instanceof TextureAtlasSprite) return;
         // Chisel's TextureVirtual shares its parent's icon name. Encode its rectangle relative to the
         // stitched parent so the same appearance keeps its identity when the pack's atlas is rearranged.
@@ -289,6 +361,20 @@ public final class ConnectedTextures {
             rect = relativeRect(icon, parent);
         }
         for (int value : rect) hash.putInt(value);
+    }
+
+    /** Match Guava's length prefix and UTF-16 little-endian chars exactly, including unpaired surrogates. */
+    static byte[] encodedName(String name) {
+        int slot = name.hashCode() & (spriteNames.length - 1);
+        if (!name.equals(spriteNames[slot])) {
+            ByteBuffer bytes = ByteBuffer.allocate(4 + name.length() * 2)
+                .order(ByteOrder.LITTLE_ENDIAN);
+            bytes.putInt(name.length());
+            for (int i = 0; i < name.length(); i++) bytes.putChar(name.charAt(i));
+            encodedNames[slot] = bytes.array();
+            spriteNames[slot] = name;
+        }
+        return encodedNames[slot];
     }
 
     static int[] relativeRect(IIcon icon, IIcon parent) {
@@ -343,6 +429,7 @@ public final class ConnectedTextures {
 
     private static final class PackRules {
 
+        final Map<Object, byte[]> ruleNames = new IdentityHashMap<Object, byte[]>();
         Map<?, ?> blocks = java.util.Collections.emptyMap(), tiles = java.util.Collections.emptyMap();
         Method resolve, current, compact, state, faceNumber, flip, neighborBits, clear;
         Field properties;
@@ -383,6 +470,8 @@ public final class ConnectedTextures {
                 neighborBits = rule.getDeclaredMethod("getNeighborBits", renderState, IIcon.class);
                 neighborBits.setAccessible(true);
                 properties = rule.getField("properties");
+                for (Method method : new Method[] { resolve, current, clear, compact, state, faceNumber })
+                    method.setAccessible(true);
                 blocks = (Map<?, ?>) rules.getType()
                     .getMethod("getBlock")
                     .invoke(index);
@@ -405,10 +494,14 @@ public final class ConnectedTextures {
                     Object rule = compact.invoke(ctx), orientation = state.invoke(ctx);
                     boolean opposite = ForgeDirection.OPPOSITES[face] == (Integer) faceNumber.invoke(orientation);
                     if ((face == 0) != opposite) flip.invoke(orientation);
-                    String resource = properties.get(rule)
-                        .toString();
-                    hash.putInt(resource.length())
-                        .putUnencodedChars(resource);
+                    byte[] name = ruleNames.get(rule);
+                    if (name == null) {
+                        name = encodedName(
+                            properties.get(rule)
+                                .toString());
+                        ruleNames.put(rule, name);
+                    }
+                    hash.putBytes(name);
                     hash.putInt((Integer) neighborBits.invoke(rule, orientation, selected));
                 }
                 return selected;
