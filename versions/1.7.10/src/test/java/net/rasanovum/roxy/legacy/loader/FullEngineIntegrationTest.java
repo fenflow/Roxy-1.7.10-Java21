@@ -75,10 +75,14 @@ public class FullEngineIntegrationTest {
             Method register = runtime.getMethod("registerBlock", String.class, int.class, int.class);
             Method registerModel = runtime
                 .getMethod("registerBlock", String.class, int.class, int.class, boolean.class);
+            Method registerVariant = runtime
+                .getMethod("registerBlock", String.class, int.class, int.class, boolean.class, String.class);
             Method ingest = runtime.getMethod("ingest", int.class, int.class, int.class, long[].class);
             Method read = runtime.getMethod("readSection", int.class, int.class, int.class, int.class);
             Method close = runtime.getMethod("close");
-            int block, observed;
+            int block, observed, straight, elbow;
+            String straightKey = "68d7ec55-1518-3b85-9f3b-a5d36b00c9ac";
+            String elbowKey = "c50001aa-aac3-3454-aa9f-f272a3a6434e";
             long voxel;
             Object first = runtime.getConstructor(Path.class)
                 .newInstance(database);
@@ -91,6 +95,12 @@ public class FullEngineIntegrationTest {
                 assertNotEquals("A live tile gets a fresh Voxy bake after the static model", block, observed);
                 verifyPreviousRecordFormat(first, block, "gregtech:test-block");
                 verifyPreviousRecordFormat(first, observed, "gregtech/test-block");
+                straight = (Integer) registerVariant
+                    .invoke(first, "gregtech:test-block", 60000, 15, false, straightKey);
+                elbow = (Integer) registerVariant.invoke(first, "gregtech:test-block", 60000, 15, false, elbowKey);
+                assertNotEquals(straight, elbow);
+                assertNotEquals(block, straight);
+                verifyPreviousRecordFormat(first, elbow, "gregtech:test-block#" + elbowKey);
                 voxel = (0x8fL << 56) | ((long) biome << 47) | ((long) block << 27);
                 long[] full = new long[4096];
                 Arrays.fill(full, voxel);
@@ -112,10 +122,14 @@ public class FullEngineIntegrationTest {
             try {
                 assertEquals(block, register.invoke(second, "gregtech:test-block", 60000, 15));
                 assertEquals(
-                    4,
+                    6,
                     runtime.getMethod("blockCount")
                         .invoke(second));
                 assertEquals(observed, registerModel.invoke(second, "gregtech:test-block", 60000, 15, true));
+                assertEquals(
+                    straight,
+                    registerVariant.invoke(second, "gregtech:test-block", 60000, 15, false, straightKey));
+                assertEquals(elbow, registerVariant.invoke(second, "gregtech:test-block", 60000, 15, false, elbowKey));
                 assertLevels(second, read, voxel);
                 ingest.invoke(second, -3, 5, -7, new long[4096]);
                 for (int level = 0; level <= 4; level++) {

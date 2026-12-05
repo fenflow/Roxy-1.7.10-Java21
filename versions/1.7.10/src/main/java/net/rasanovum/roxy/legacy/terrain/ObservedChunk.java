@@ -18,6 +18,9 @@ final class ObservedChunk implements IBlockAccess {
     final BiomeGenBase[] biomes = new BiomeGenBase[256];
     final boolean noSky;
     private final World world;
+    private final Chunk[] neighbors = new Chunk[9];
+    private int checkedNeighbors;
+    int missingNeighbors;
     boolean ready;
 
     ObservedChunk(Chunk chunk, World world) {
@@ -27,6 +30,8 @@ final class ObservedChunk implements IBlockAccess {
     }
 
     void prepare() {
+        missingNeighbors = 0;
+        checkedNeighbors = 0;
         if (ready) return;
         for (int z = 0; z < 16; z++) for (int x = 0; x < 16; x++)
             biomes[x + z * 16] = chunk.getBiomeGenForWorldCoords(x, z, world.getWorldChunkManager());
@@ -37,16 +42,39 @@ final class ObservedChunk implements IBlockAccess {
         return y >= 0 && y < 256 && x >> 4 == chunk.xPosition && z >> 4 == chunk.zPosition;
     }
 
+    private Chunk source(int x, int y, int z) {
+        if (y < 0 || y >= 256) return null;
+        int dx = (x >> 4) - chunk.xPosition, dz = (z >> 4) - chunk.zPosition;
+        if (dx == 0 && dz == 0) return chunk;
+        if (dx < -1 || dx > 1 || dz < -1 || dz > 1) return null;
+        int slot = 4 + dx + 3 * dz;
+        // Look up each requested neighbor once per section and retain received data across an unload.
+        if ((checkedNeighbors & (1 << slot)) == 0) {
+            checkedNeighbors |= 1 << slot;
+            if (world.getChunkProvider()
+                .chunkExists(x >> 4, z >> 4)) {
+                Chunk loaded = world.getChunkFromChunkCoords(x >> 4, z >> 4);
+                if (!(loaded instanceof net.minecraft.world.chunk.EmptyChunk)) neighbors[slot] = loaded;
+            }
+        }
+        Chunk neighbor = neighbors[slot];
+        if (neighbor == null) missingNeighbors |= 1 << slot;
+        return neighbor;
+    }
+
     public Block getBlock(int x, int y, int z) {
-        return inside(x, y, z) ? chunk.getBlock(x & 15, y, z & 15) : Blocks.air;
+        Chunk at = source(x, y, z);
+        return at == null ? Blocks.air : at.getBlock(x & 15, y, z & 15);
     }
 
     public int getBlockMetadata(int x, int y, int z) {
-        return inside(x, y, z) ? chunk.getBlockMetadata(x & 15, y, z & 15) : 0;
+        Chunk at = source(x, y, z);
+        return at == null ? 0 : at.getBlockMetadata(x & 15, y, z & 15);
     }
 
     public TileEntity getTileEntity(int x, int y, int z) {
-        return inside(x, y, z) ? (TileEntity) chunk.chunkTileEntityMap.get(new ChunkPosition(x & 15, y, z & 15)) : null;
+        Chunk at = source(x, y, z);
+        return at == null ? null : (TileEntity) at.chunkTileEntityMap.get(new ChunkPosition(x & 15, y, z & 15));
     }
 
     int light(EnumSkyBlock kind, int x, int y, int z) {
@@ -76,6 +104,10 @@ final class ObservedChunk implements IBlockAccess {
     }
 
     public BiomeGenBase getBiomeGenForCoords(int x, int z) {
+        if (!inside(x, 0, z)) {
+            Chunk at = source(x, 0, z);
+            if (at != null) return at.getBiomeGenForWorldCoords(x & 15, z & 15, world.getWorldChunkManager());
+        }
         return biomes[(x & 15) + (z & 15) * 16];
     }
 
@@ -92,6 +124,9 @@ final class ObservedChunk implements IBlockAccess {
     }
 
     public boolean isSideSolid(int x, int y, int z, ForgeDirection side, boolean fallback) {
-        return getBlock(x, y, z).isOpaqueCube();
+        Chunk at = source(x, y, z);
+        return at == null ? fallback
+            : at.getBlock(x & 15, y, z & 15)
+                .isSideSolid(this, x, y, z, side);
     }
 }

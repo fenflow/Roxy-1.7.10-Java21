@@ -2,6 +2,7 @@ package net.rasanovum.roxy.legacy.bridge;
 
 import static org.junit.Assert.*;
 
+import java.io.DataInputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
@@ -95,5 +96,44 @@ public class ObservedModelStoreTest {
         assertNull(store.get(BLOCK, 0));
         store.put(BLOCK, 0, atlas.model());
         assertNotNull(store.get(BLOCK, 0));
+    }
+
+    @Test
+    public void onlyStaticMaterialColoursNeedTheExtendedMetadataFormat() throws Exception {
+        Path database = temporary.getRoot()
+            .toPath();
+        Atlas atlas = new Atlas(0);
+        ObservedModelStore store = new ObservedModelStore(database, atlas);
+        ModelSnapshot model = atlas.model();
+        store.put(BLOCK, 0, model);
+        Path file;
+        try (java.util.stream.Stream<Path> files = Files.list(database.resolve("observed-models"))) {
+            file = files.findFirst()
+                .get();
+        }
+        try (DataInputStream in = new DataInputStream(Files.newInputStream(file))) {
+            assertEquals(0x524d3101, in.readInt());
+        }
+        int flags = LegacyVertexColour.metadata(0xff3157da, 0xffffff, true, true);
+        for (int i = 5; i < model.vertices.length; i += 6) model.vertices[i] = flags;
+        store.put(BLOCK, 0, model);
+        try (DataInputStream in = new DataInputStream(Files.newInputStream(file))) {
+            assertEquals(0x524d3102, in.readInt());
+        }
+        assertArrayEquals(model.vertices, store.get(BLOCK, 0).vertices, 0.000001f);
+    }
+
+    @Test
+    public void enclosedConnectedGlassCanPersistZeroVisibleFaces() {
+        ObservedModelStore store = new ObservedModelStore(
+            temporary.getRoot()
+                .toPath(),
+            new Atlas(0));
+        ModelSnapshot empty = new ModelSnapshot(new float[0], false, false, true, 0, 0xffffff);
+        store.put(BLOCK, 0, empty);
+        ModelSnapshot restored = store.get(BLOCK, 0);
+        assertNotNull(restored);
+        assertTrue(restored.translucent);
+        assertEquals(0, restored.vertices.length);
     }
 }

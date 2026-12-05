@@ -57,7 +57,8 @@ public final class TerrainRuntime implements AutoCloseable {
         WorldMapper mapper = (WorldMapper) (Object) world.engine.getMapper();
         return java.util.Arrays.stream(mapper.getStateEntries())
             .filter(entry -> entry.id != 0)
-            .map(entry -> entry.state.name() + "\t" + entry.state.metadata())
+            .map(entry -> entry.state.name() + "\t" + entry.state.metadata() + "\t" + entry.state.appearance())
+            .distinct()
             .toArray(String[]::new);
     }
 
@@ -87,6 +88,10 @@ public final class TerrainRuntime implements AutoCloseable {
 
     public int registerBlock(String name, int metadata, int opacity, boolean observed) {
         return world.registerBlock(name, metadata, opacity, observed);
+    }
+
+    public int registerBlock(String name, int metadata, int opacity, boolean observed, String appearance) {
+        return world.registerBlock(name, metadata, opacity, observed, appearance);
     }
 
     public void setDistance(int chunks) {

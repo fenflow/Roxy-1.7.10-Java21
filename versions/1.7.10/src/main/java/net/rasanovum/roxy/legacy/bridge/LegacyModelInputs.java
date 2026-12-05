@@ -42,8 +42,12 @@ public final class LegacyModelInputs {
     }
 
     public static ModelSnapshot get(String name, int metadata) {
+        return get(name, metadata, "");
+    }
+
+    public static ModelSnapshot get(String name, int metadata, String appearance) {
         if (name.equals("minecraft:air")) return new ModelSnapshot(new float[0], false, false, false, 0, 0xffffff);
-        ModelSnapshot result = MODELS.get(name + ":" + metadata);
+        ModelSnapshot result = MODELS.get(modelName(name, appearance) + ":" + metadata);
         if (result == null) throw new IllegalStateException(
             "Model has not been captured on the client thread: " + name + ":" + metadata);
         return result;
@@ -100,10 +104,35 @@ public final class LegacyModelInputs {
     public static void captureObserved(Block block, int metadata, IBlockAccess world, int x, int y, int z,
         ObservedModelStore store) throws Exception {
         String name = Block.blockRegistry.getNameForObject(block);
+        captureObserved(name, block, metadata, world, x, y, z, store);
+    }
+
+    public static String modelName(String name, String appearance) {
+        return appearance.isEmpty() ? name : name + "#" + appearance;
+    }
+
+    public static void captureObserved(String name, Block block, int metadata, IBlockAccess world, int x, int y, int z,
+        ObservedModelStore store) throws Exception {
         String key = name + ":" + metadata;
         if (hasObservation(name, metadata)) return;
         if (MODELS.get(key) != null) upgradedModels.add(key);
         ModelSnapshot model = capture(key + ":observed", block, metadata, world, x, y, z);
+        // A connected sprite can occur in many biomes. Keep the ordinary model's tint table
+        // so whichever biome was observed first doesn't colour every instance of that sprite.
+        if (!needsTile(block, metadata) && ConnectedTextures.applies(block, metadata)) {
+            ModelSnapshot base = capture(block, metadata);
+            if (!base.biomeColours()
+                .isEmpty())
+                model = new ModelSnapshot(
+                    model.vertices,
+                    model.fluid,
+                    model.leaves,
+                    model.translucent,
+                    model.emission,
+                    base.colour,
+                    base.biomeColours(),
+                    model.fluidFaces);
+        }
         MODELS.remember(key, model);
         store.put(name, metadata, model);
     }
@@ -129,7 +158,13 @@ public final class LegacyModelInputs {
     }
 
     public static void captureCached(String name, int metadata, ObservedModelStore store) throws Exception {
-        String key = name + ":" + metadata;
+        captureCached(name, metadata, "", store);
+    }
+
+    public static void captureCached(String name, int metadata, String appearance, ObservedModelStore store)
+        throws Exception {
+        String modelName = modelName(name, appearance);
+        String key = modelName + ":" + metadata;
         if (MODELS.get(key) != null) return;
         Block block = (Block) Block.blockRegistry.getObject(name);
         ModelSnapshot snapshot;
@@ -139,7 +174,8 @@ public final class LegacyModelInputs {
             org.apache.logging.log4j.LogManager.getLogger("Roxy")
                 .warn("Cached block {}:{} is unavailable; using stone for its saved terrain", name, metadata);
         } else {
-            snapshot = store == null || !needsTile(block, metadata) ? null : store.get(name, metadata);
+            snapshot = store == null || (appearance.isEmpty() && !needsTile(block, metadata)) ? null
+                : store.get(modelName, metadata);
             if (snapshot == null) snapshot = capture(block, metadata);
             else MODELS.remember(key + ":observed", snapshot);
         }
@@ -213,8 +249,14 @@ public final class LegacyModelInputs {
                 }
                 vertices = fluidFaces[1];
                 fluidFace[0] = -1;
-            } else vertices = geometry(manager, access, block, colour, true, wx, wy, wz);
-            if (world != null && vertices.length == 0) {
+            } else {
+                boolean cullConnectedFaces = world != null && ConnectedTextures.applies(block, metadata)
+                    && !ConnectedTextures.forceAllFaces(block);
+                vertices = geometry(manager, access, block, colour, !cullConnectedFaces, wx, wy, wz);
+            }
+            if (world != null && vertices.length == 0
+                && !(ConnectedTextures.applies(block, metadata) && !ConnectedTextures.forceAllFaces(block)
+                    && ConnectedTextures.fullyHidden(block, access, wx, wy, wz))) {
                 // Tile-special renderers can draw separately from RenderBlocks.
                 int light = emission(block, world, wx, wy, wz);
                 ModelSnapshot flower = FloatingFlowerModel.capture(world.getTileEntity(wx, wy, wz), light);
@@ -390,6 +432,8 @@ public final class LegacyModelInputs {
                 .getTextureMapBlocks();
             IIcon nullTileError = errorSprite(atlas, "angelica:error_block_0");
             IIcon badIndexError = errorSprite(atlas, "angelica:error_block_1");
+            boolean materialColours = colour == 0xffffff
+                && VisualConnections.usesMaterialColours(block, access, x, y, z);
             for (Object quad : quads) {
                 boolean shade = (Boolean) view.getMethod("hasDirectionalShading")
                     .invoke(quad);
@@ -399,14 +443,11 @@ public final class LegacyModelInputs {
                 // Angelica capture paths normalize their vertex colours and omit the quad flag.
                 shade |= block.getRenderType() == 0 || block.getMaterial()
                     .isLiquid() || LegacyVertexColour.hasDirectionalShade(vertexColour, colour);
-                int red = vertexColour & 255;
-                int green = (vertexColour >>> 8) & 255;
-                int blue = (vertexColour >>> 16) & 255;
-                boolean tinted = colour != 0xffffff && (red != green || green != blue);
+                int flags = LegacyVertexColour.metadata(vertexColour, colour, shade, materialColours);
                 for (int vertex = 0; vertex < 4; vertex++) {
                     for (Method value : values) vertices[cursor++] = ((Number) value.invoke(quad, vertex)).floatValue();
                     // Legacy solid renderers also emit alpha-cutout overlays (notably grass sides).
-                    vertices[cursor++] = 1 | (shade ? 2 : 0) | (tinted ? 4 : 0);
+                    vertices[cursor++] = flags;
                 }
                 // A nested RenderBlocks can emit Angelica's error cube while returning normally.
                 // Discard the partial model before Voxy samples either of those sprites.

@@ -18,6 +18,7 @@ final class ModelInputPatch implements Opcodes {
     static byte[] apply(String name, byte[] input) {
         if (name.equals(MESHER.replace('/', '.'))) return adaptBoundaryLighting(input);
         if (name.equals("me.cortex.voxy.client.core.model.ModelFactory")) return adaptLighting(input);
+        if (name.equals((BAKERY + "SoftwareRasterizer").replace('/', '.'))) return adaptMaterialColour(input);
         if (!name.equals((BAKERY + "SoftwareModelTextureBakery").replace('/', '.'))
             && !name.equals((BAKERY + "ReuseVertexConsumer").replace('/', '.'))) return input;
         ClassReader reader = new ClassReader(input);
@@ -82,6 +83,42 @@ final class ModelInputPatch implements Opcodes {
             }
         }, 0);
         return writer.toByteArray();
+    }
+
+    private static byte[] adaptMaterialColour(byte[] input) {
+        ClassWriter output = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        final int[] hooks = { 0 };
+        new ClassReader(input).accept(new ClassVisitor(ASM9, output) {
+
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String desc, String signature,
+                String[] exceptions) {
+                MethodVisitor method = super.visitMethod(access, name, desc, signature, exceptions);
+                if (!name.equals("rasterPixel") || !desc.equals("(IFFF)V")) return method;
+                return new MethodVisitor(ASM9, method) {
+
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String name, String desc, boolean itf) {
+                        super.visitMethodInsn(opcode, owner, name, desc, itf);
+                        if (opcode == INVOKEVIRTUAL && owner.equals(BAKERY + "SoftwareRasterizer")
+                            && name.equals("sampleTexture")
+                            && desc.equals("(FF)I")) {
+                            // The pinned rasterPixel has already decoded the quad's metadata into local 6.
+                            super.visitVarInsn(ILOAD, 6);
+                            super.visitMethodInsn(
+                                INVOKESTATIC,
+                                "net/rasanovum/roxy/legacy/bridge/LegacyVertexColour",
+                                "applyMaterialTint",
+                                "(II)I",
+                                false);
+                            hooks[0]++;
+                        }
+                    }
+                };
+            }
+        }, 0);
+        if (hooks[0] != 1) throw new IllegalStateException("Unsupported Voxy material texture lookup");
+        return output.toByteArray();
     }
 
     private static byte[] adaptLighting(byte[] input) {

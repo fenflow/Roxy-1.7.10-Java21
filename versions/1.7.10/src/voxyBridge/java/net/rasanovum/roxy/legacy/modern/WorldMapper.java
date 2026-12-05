@@ -74,7 +74,12 @@ public final class WorldMapper {
                     int slash = name.indexOf('/'), colon = name.indexOf(':');
                     boolean observed = slash >= 0 && (colon < 0 || slash < colon);
                     if (observed) name = name.substring(0, slash) + ':' + name.substring(slash + 1);
-                    BlockState state = new BlockState(name, in.readInt(), in.readUnsignedByte(), observed);
+                    // Keep the legacy record layout so an older test build can still open the database.
+                    int separator = name.lastIndexOf('#');
+                    if (separator != name.length() - 37) separator = -1; // '#' plus a UUID
+                    String appearance = separator < 0 ? "" : name.substring(separator + 1);
+                    if (separator >= 0) name = name.substring(0, separator);
+                    BlockState state = new BlockState(name, in.readInt(), in.readUnsignedByte(), observed, appearance);
                     if (stateIds.put(state, id) != null) throw new IOException("Duplicate legacy state");
                     states.add(new StateEntry(id, state));
                 } else if (type == 2 && id == biomes.size()) {
@@ -126,6 +131,8 @@ public final class WorldMapper {
                 if (colon < 0) throw new IllegalArgumentException("Expected qualified block name");
                 name = name.substring(0, colon) + '/' + name.substring(colon + 1);
             }
+            if (state != null && !state.appearance()
+                .isEmpty()) name += "#" + state.appearance();
             out.writeUTF(name);
             if (state != null) {
                 out.writeInt(state.metadata());

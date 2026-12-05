@@ -8,6 +8,7 @@ import java.nio.file.Paths;
 import java.util.Arrays;
 
 import net.rasanovum.roxy.legacy.bridge.LegacyModelInputs;
+import net.rasanovum.roxy.legacy.bridge.LegacyVertexColour;
 import net.rasanovum.roxy.legacy.bridge.ModelCaptureCache;
 import net.rasanovum.roxy.legacy.bridge.ModelSnapshot;
 
@@ -18,12 +19,18 @@ public class OriginalModelBakerTest {
 
     @Test
     public void originalSixViewBakerHasNoCracksOnCardinalCubeFaces() throws Exception {
-        verifyModel(false);
+        verifyModel(false, 3, 0xff987654);
     }
 
     @Test
     public void fluidInputsKeepFullSidesAndAnIndependentlyLoweredSurface() throws Exception {
-        verifyModel(true);
+        verifyModel(true, 3, 0xff987654);
+    }
+
+    @Test
+    public void capturedCableDyeModulatesTheActualBakersAtlasSample() throws Exception {
+        int blueAndRed = LegacyVertexColour.metadata(0xffff00ff, 0xffffff, true, true);
+        verifyModel(false, blueAndRed, 0xff980054);
     }
 
     @Test
@@ -44,7 +51,7 @@ public class OriginalModelBakerTest {
     }
 
     @SuppressWarnings("unchecked")
-    private void verifyModel(boolean fluid) throws Exception {
+    private void verifyModel(boolean fluid, int flags, int expectedColour) throws Exception {
         String configured = System.getProperty("roxy.voxyJar");
         Assume.assumeNotNull(configured);
         float[][] corners = { { 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 1 }, { 0, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 0 },
@@ -56,7 +63,7 @@ public class OriginalModelBakerTest {
             System.arraycopy(corners[face], vertex * 3, geometry, index, 3);
             geometry[index + 3] = .5f;
             geometry[index + 4] = .5f;
-            geometry[index + 5] = 3;
+            geometry[index + 5] = flags;
         }
         Field cache = LegacyModelInputs.class.getDeclaredField("MODELS");
         cache.setAccessible(true);
@@ -108,7 +115,10 @@ public class OriginalModelBakerTest {
                 java.lang.reflect.Method read = memory.getMethod("memGetLong", long.class);
                 for (int face = 0; face < 6; face++) for (int pixel = 0; pixel < 256; pixel++) {
                     long value = (Long) read.invoke(null, output + (face * 256 + pixel) * 8L);
-                    assertEquals("Crack/colour error on face " + face + ", pixel " + pixel, 0xff987654, (int) value);
+                    assertEquals(
+                        "Crack/colour error on face " + face + ", pixel " + pixel,
+                        expectedColour,
+                        (int) value);
                 }
                 if (fluid) {
                     long bottom = (Long) read.invoke(null, output);

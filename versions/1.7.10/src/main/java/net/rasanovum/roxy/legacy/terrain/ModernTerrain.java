@@ -28,9 +28,11 @@ import net.minecraftforge.client.event.RenderGameOverlayEvent;
 import net.minecraftforge.client.event.RenderWorldLastEvent;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.common.config.Configuration;
+import net.rasanovum.roxy.legacy.bridge.ConnectedTextures;
 import net.rasanovum.roxy.legacy.bridge.LegacyMapper;
 import net.rasanovum.roxy.legacy.bridge.LegacyModelInputs;
 import net.rasanovum.roxy.legacy.bridge.ObservedModelStore;
+import net.rasanovum.roxy.legacy.bridge.VisualConnections;
 import net.rasanovum.roxy.legacy.loader.ExternalVoxyLoader;
 import net.rasanovum.roxy.legacy.loader.LoadDiagnostics;
 import net.rasanovum.roxy.legacy.loader.VoxyJarLocator;
@@ -44,6 +46,7 @@ import org.lwjgl.opengl.GL11;
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
+import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 
 /** Experimental client lifecycle for the actual external Voxy renderer. */
 public final class ModernTerrain implements IResourceManagerReloadListener {
@@ -56,7 +59,8 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
     private WorldClient world;
     private WorldClient observedWorld;
     private Method ingest, ingestCapacity, registerBlock, registerBiome, draw, prepare, close, debug;
-    private final Map<Block, it.unimi.dsi.fastutil.ints.Int2IntMap> states = new IdentityHashMap<Block, it.unimi.dsi.fastutil.ints.Int2IntMap>();
+    private final Map<Block, CapturedBlock> states = new IdentityHashMap<Block, CapturedBlock>();
+    private final Map<Long, int[]> missingBorders = new HashMap<Long, int[]>();
     private ObservedModelStore observedModels;
     private final java.util.Set<Block> unsafeProperties = java.util.Collections
         .newSetFromMap(new IdentityHashMap<Block, Boolean>());
@@ -196,12 +200,13 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
         observedModels = new ObservedModelStore(database);
         for (String entry : (String[]) type.getMethod("requiredModels")
             .invoke(runtime)) {
-            String[] parts = entry.split("\t");
-            LegacyModelInputs.captureCached(parts[0], Integer.parseInt(parts[1]), observedModels);
+            String[] parts = entry.split("\t", -1);
+            LegacyModelInputs.captureCached(parts[0], Integer.parseInt(parts[1]), parts[2], observedModels);
         }
         ingest = type.getMethod("ingest", int.class, int.class, int.class, long[].class);
         ingestCapacity = type.getMethod("ingestCapacity");
-        registerBlock = type.getMethod("registerBlock", String.class, int.class, int.class, boolean.class);
+        registerBlock = type
+            .getMethod("registerBlock", String.class, int.class, int.class, boolean.class, String.class);
         registerBiome = type.getMethod("registerBiome", int.class);
         draw = type.getMethod(
             "render",
@@ -253,17 +258,33 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
     }
 
     void changed(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
-        int firstY = Math.max(0, minY >> 4), lastY = Math.min(15, maxY >> 4);
+        // Connections and face textures on either side of a section boundary depend on this update.
+        int firstY = Math.max(0, (minY - 1) >> 4), lastY = Math.min(15, (maxY + 1) >> 4);
         if (firstY > lastY || (long) maxX - minX > 2048 || (long) maxZ - minZ > 2048) return;
         int mask = ((1 << (lastY + 1)) - 1) & ~((1 << firstY) - 1);
         synchronized (dirty) {
-            for (int z = minZ >> 4; z <= maxZ >> 4; z++) for (int x = minX >> 4; x <= maxX >> 4; x++) {
-                long key = LodChunk.key(x, z);
-                // A section already processed in a partially captured chunk can change again.
-                if (queue.changed(key, mask)) continue;
-                if (!captured.containsKey(key)) continue;
-                Integer previous = dirty.get(key);
-                if (previous != null || dirty.size() < 4096) dirty.put(key, mask | (previous == null ? 0 : previous));
+            for (int z = (minZ - 1) >> 4; z <= (maxZ + 1) >> 4; z++)
+                for (int x = (minX - 1) >> 4; x <= (maxX + 1) >> 4; x++) markSections(LodChunk.key(x, z), mask);
+        }
+    }
+
+    private void markSections(long key, int mask) {
+        if (queue.changed(key, mask) || !captured.containsKey(key)) return;
+        Integer previous = dirty.get(key);
+        if (previous != null || dirty.size() < 4096) dirty.put(key, mask | (previous == null ? 0 : previous));
+    }
+
+    private void neighborArrived(Chunk chunk) {
+        synchronized (dirty) {
+            for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) {
+                if (dx == 0 && dz == 0) continue;
+                long key = LodChunk.key(chunk.xPosition - dx, chunk.zPosition - dz);
+                int[] missing = missingBorders.get(key);
+                int slot = 4 + dx + dz * 3;
+                if (missing != null && missing[slot] != 0) {
+                    markSections(key, missing[slot]);
+                    missing[slot] = 0;
+                }
             }
         }
     }
@@ -324,6 +345,7 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
     public static void chunkReceived(Chunk chunk) {
         ModernTerrain terrain = INSTANCE;
         if (terrain.runtime == null || chunk.worldObj != terrain.world) return;
+        terrain.neighborArrived(chunk);
         int preferred = 0;
         net.minecraft.world.chunk.storage.ExtendedBlockStorage[] storage = chunk.getBlockStorageArray();
         for (int sy = 0; sy < 16; sy++) if (storage[sy] != null && !storage[sy].isEmpty()) preferred |= 1 << sy;
@@ -346,6 +368,7 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
                 if (changed != null) queue.offer(key, new ObservedChunk(event.getChunk(), world), changed, changed);
             }
             captured.remove(key);
+            missingBorders.remove(key);
         }
     }
 
@@ -391,34 +414,12 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
                 }
                 if (!air) {
                     int meta = chunk.getBlockMetadata(x, wy, z);
-                    int key = (opacity << 16) | meta;
-                    it.unimi.dsi.fastutil.ints.Int2IntMap blockStates = states.get(block);
-                    if (blockStates == null) {
-                        blockStates = new it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap();
-                        blockStates.defaultReturnValue(-1);
-                        states.put(block, blockStates);
+                    CapturedBlock type = states.get(block);
+                    if (type == null) {
+                        type = new CapturedBlock(block);
+                        states.put(block, type);
                     }
-                    int known = blockStates.get(key);
-                    // A negative cached ID means the block arrived before its tile data. Recheck only
-                    // these states so that a later block update can replace the initial static model.
-                    if (known == -1 || (known < -1 && observed.getTileEntity(wx, wy, wz) != null)) {
-                        String name = Block.blockRegistry.getNameForObject(block);
-                        boolean needsTile = LegacyModelInputs.needsTile(block, meta);
-                        boolean hasModel = LegacyModelInputs.hasObservation(name, meta);
-                        if (!hasModel && needsTile && observed.getTileEntity(wx, wy, wz) != null) {
-                            LegacyModelInputs.captureObserved(block, meta, observed, wx, wy, wz, observedModels);
-                            hasModel = true;
-                        } else LegacyModelInputs.capture(block, meta);
-                        known = (Integer) registerBlock.invoke(
-                            runtime,
-                            name,
-                            meta,
-                            opacity,
-                            needsTile && LegacyModelInputs.needsNewBake(name, meta));
-                        if (needsTile && !hasModel) known = ~known;
-                        blockStates.put(key, known);
-                    }
-                    id = known < 0 ? ~known : known;
+                    id = type.resolve(meta, opacity, observed, wx, wy, wz);
                 }
                 int sky = world.provider.hasNoSky ? 0 : chunk.getSavedLightValue(EnumSkyBlock.Sky, x, wy, z);
                 int light = chunk.getSavedLightValue(EnumSkyBlock.Block, x, wy, z);
@@ -434,7 +435,80 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
                 data[x + 16 * (z + 16 * y)] = LegacyMapper.pack(id, biomeId, sky, light);
             }
         }
+        if (observed.missingNeighbors != 0
+            && world.getChunkFromChunkCoords(chunk.xPosition, chunk.zPosition) == chunk) {
+            long key = LodChunk.key(chunk.xPosition, chunk.zPosition);
+            int[] missing = missingBorders.computeIfAbsent(key, ignored -> new int[9]);
+            for (int bit = observed.missingNeighbors; bit != 0; bit &= bit - 1)
+                missing[Integer.numberOfTrailingZeros(bit)] |= 1 << sy;
+        }
         ingest.invoke(runtime, chunk.xPosition, sy, chunk.zPosition, data);
+    }
+
+    private static final class ModelIds {
+
+        final String appearance;
+        final Int2IntOpenHashMap ids = new Int2IntOpenHashMap();
+
+        ModelIds(String appearance) {
+            this.appearance = appearance;
+            ids.defaultReturnValue(-1);
+        }
+    }
+
+    private final class CapturedBlock {
+
+        final Block block;
+        final String name;
+        final boolean connections;
+        final ModelIds ordinary = new ModelIds("");
+        Map<String, ModelIds> variants;
+
+        CapturedBlock(Block block) {
+            this.block = block;
+            name = Block.blockRegistry.getNameForObject(block);
+            connections = VisualConnections.handles(block);
+        }
+
+        int resolve(int meta, int opacity, ObservedChunk source, int x, int y, int z) throws Exception {
+            String shape = connections ? VisualConnections.variant(block, meta, source, x, y, z) : null;
+            String texture = ConnectedTextures.applies(block, meta)
+                ? ConnectedTextures.signature(block, meta, source, x, y, z)
+                : "";
+            ModelIds model = ordinary;
+            if (shape != null || !texture.isEmpty()) {
+                String signature = shape == null ? "t:" + texture : texture.isEmpty() ? shape : shape + "#" + texture;
+                if (variants == null) variants = new HashMap<String, ModelIds>();
+                model = variants.get(signature);
+                if (model == null) {
+                    String appearance = UUID.nameUUIDFromBytes(signature.getBytes(StandardCharsets.UTF_8))
+                        .toString();
+                    variants.put(signature, model = new ModelIds(appearance));
+                }
+            }
+            int key = (opacity << 16) | meta;
+            int known = model.ids.get(key);
+            if (known >= 0) return known;
+            if (known < -1 && source.getTileEntity(x, y, z) == null) return ~known;
+
+            String modelName = LegacyModelInputs.modelName(name, model.appearance);
+            boolean needsTile = LegacyModelInputs.needsTile(block, meta);
+            boolean hasModel = LegacyModelInputs.hasObservation(modelName, meta);
+            if (model != ordinary || (needsTile && source.getTileEntity(x, y, z) != null)) {
+                if (!hasModel)
+                    LegacyModelInputs.captureObserved(modelName, block, meta, source, x, y, z, observedModels);
+                hasModel = true;
+            } else LegacyModelInputs.capture(block, meta);
+            int id = (Integer) registerBlock.invoke(
+                runtime,
+                name,
+                meta,
+                opacity,
+                LegacyModelInputs.needsNewBake(modelName, meta),
+                model.appearance);
+            model.ids.put(key, needsTile && !hasModel ? ~id : id);
+            return id;
+        }
     }
 
     @SubscribeEvent
@@ -552,6 +626,7 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
             observedWorld = null;
             queue.clear();
             captured.clear();
+            missingBorders.clear();
             synchronized (dirty) {
                 dirty.clear();
             }
@@ -570,6 +645,9 @@ public final class ModernTerrain implements IResourceManagerReloadListener {
 
     public void onResourceManagerReload(IResourceManager manager) {
         stop(world != null && world == mc.theWorld);
+        // Re-evaluate the visible terrain against the new pack's connection rules.
+        captured.clear();
+        ConnectedTextures.clear();
         LegacyModelInputs.clear();
     }
 
