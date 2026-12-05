@@ -21,6 +21,15 @@ import com.google.common.hash.Hashing;
 public class ConnectedTexturesTest {
 
     @Test
+    public void directionalShadingFollowsChiselsStockRenderContext() {
+        for (String type : new String[] { "NORMAL", "TOPSIDE", "TOPBOTSIDE", "CTMH", "V9", "V4", "R16", "R9", "R4" })
+            assertTrue(type, ConnectedTextures.usesStandardFaces(type));
+        for (String type : new String[] { "CUSTOM", "CTMV", "CTMX", "UNKNOWN" })
+            assertFalse(type, ConnectedTextures.usesStandardFaces(type));
+        assertFalse(ConnectedTextures.isStandardChiselCube(new Block(Material.rock) {}, 7));
+    }
+
+    @Test
     public void cachedSpriteEncodingKeepsTheExistingMurmurKeyAcrossCacheCollisions() {
         // "Aa" and "BB" have the same String hash. Include non-ASCII and unpaired UTF-16 code units.
         for (String name : new String[] { "Aa", "BB", "Aa", "mod:\u0394\ud800", "" }) {

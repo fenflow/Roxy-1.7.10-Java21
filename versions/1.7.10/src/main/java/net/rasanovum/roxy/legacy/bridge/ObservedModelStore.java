@@ -117,6 +117,10 @@ public final class ObservedModelStore implements AutoCloseable {
     }
 
     public ModelSnapshot get(String name, int meta) {
+        return get(name, meta, false);
+    }
+
+    ModelSnapshot get(String name, int meta, boolean standardShade) {
         UUID key = key(name, meta);
         byte[] bytes;
         synchronized (pending) {
@@ -152,11 +156,10 @@ public final class ObservedModelStore implements AutoCloseable {
                     for (int axis = 0; axis < 3; axis++) vertices[v + axis] = finite(in.readFloat());
                     vertices[v + 3] = icon.getMinU() + finite(in.readFloat()) * (icon.getMaxU() - icon.getMinU());
                     vertices[v + 4] = icon.getMinV() + finite(in.readFloat()) * (icon.getMaxV() - icon.getMinV());
-                    if (format == MATERIAL_FORMAT) {
-                        int flags = in.readInt();
-                        if (flags < 0 || flags > LegacyVertexColour.MAX_METADATA) return null;
-                        vertices[v + 5] = flags;
-                    } else vertices[v + 5] = in.readUnsignedByte();
+                    int flags = format == MATERIAL_FORMAT ? in.readInt() : in.readUnsignedByte();
+                    if (flags < 0 || flags > LegacyVertexColour.MAX_METADATA) return null;
+                    // Older snapshots inferred this bit from the lighting at their first location.
+                    vertices[v + 5] = standardShade ? flags | LegacyVertexColour.DIRECTIONAL_SHADE : flags;
                 }
             }
             if (in.read() != -1) return null;

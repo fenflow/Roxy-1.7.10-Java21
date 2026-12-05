@@ -10,6 +10,8 @@ import org.objectweb.asm.Opcodes;
 final class ModelInputPatch implements Opcodes {
 
     private static final String BAKERY = "me/cortex/voxy/client/core/model/bakery/";
+    private static final String MODEL = "me/cortex/voxy/client/core/model/";
+    private static final String FACE_TEXTURES = "[L" + MODEL + "ColourDepthTextureData;";
     private static final String MESHER = "me/cortex/voxy/client/core/rendering/building/RenderDataFactory";
     private static final String BRIDGE = VoxyPlatformPatch.BRIDGE;
 
@@ -123,17 +125,43 @@ final class ModelInputPatch implements Opcodes {
 
     private static byte[] adaptLighting(byte[] input) {
         ClassWriter output = new ClassWriter(ClassWriter.COMPUTE_MAXS);
-        final int[] hooks = { 0 };
+        final int[] lightingHooks = { 0 }, dedupHooks = { 0 };
         new ClassReader(input).accept(new ClassVisitor(ASM9, output) {
 
             @Override
             public MethodVisitor visitMethod(int access, String name, String desc, String signature,
                 String[] exceptions) {
                 MethodVisitor visitor = super.visitMethod(access, name, desc, signature, exceptions);
-                if (!name.equals("processTextureBakeResult")) return visitor;
+                String bakeResult = "(IL" + BRIDGE
+                    + "BlockState;"
+                    + FACE_TEXTURES
+                    + "ZZL"
+                    + BRIDGE
+                    + "PlatformTypes$Layer;)L"
+                    + MODEL
+                    + "ModelFactory$ModelBakeResultUpload;";
+                if (!name.equals("processTextureBakeResult") || !desc.equals(bakeResult)) return visitor;
                 return new MethodVisitor(ASM9, visitor) {
 
                     private boolean modelMetadata;
+
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String name, String desc, boolean itf) {
+                        if (opcode == INVOKESPECIAL && owner.equals(MODEL + "ModelFactory$ModelEntry")
+                            && name.equals("<init>")
+                            && desc.equals("(" + FACE_TEXTURES + "II)V")) {
+                            // The CPU-only key has room for a shade bit: fluid IDs are -1 or a 16-bit model ID.
+                            // Pack the constructor argument only, leaving the fluid LUT and tint colour intact.
+                            super.visitInsn(SWAP);
+                            super.visitInsn(ICONST_1);
+                            super.visitInsn(ISHL);
+                            super.visitVarInsn(ILOAD, 4); // isShaded
+                            super.visitInsn(IOR);
+                            super.visitInsn(SWAP);
+                            dedupHooks[0]++;
+                        }
+                        super.visitMethodInsn(opcode, owner, name, desc, itf);
+                    }
 
                     @Override
                     public void visitFieldInsn(int opcode, String owner, String field, String descriptor) {
@@ -153,14 +181,15 @@ final class ModelInputPatch implements Opcodes {
                                 "(JL" + BRIDGE + "BlockState;)J",
                                 false);
                             modelMetadata = false;
-                            hooks[0]++;
+                            lightingHooks[0]++;
                         }
                         super.visitInsn(opcode);
                     }
                 };
             }
         }, 0);
-        if (hooks[0] != 1) throw new IllegalStateException("Unsupported Voxy model lighting boundary");
+        if (dedupHooks[0] != 1) throw new IllegalStateException("Unsupported Voxy model deduplication key");
+        if (lightingHooks[0] != 1) throw new IllegalStateException("Unsupported Voxy model lighting boundary");
         return output.toByteArray();
     }
 

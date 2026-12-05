@@ -81,6 +81,28 @@ public class ObservedModelStoreTest {
     }
 
     @Test
+    public void restoresDirectionalLightingOnOldStandardCubeVariantsWithoutChangingTheirTextureOrTint() {
+        Path database = temporary.getRoot()
+            .toPath();
+        Atlas atlas = new Atlas(0);
+        String variant = BLOCK + "#" + UUID.randomUUID();
+        for (int flags : new int[] { 5, 0x23619 }) {
+            ModelSnapshot model = atlas.model();
+            for (int i = 5; i < model.vertices.length; i += 6) model.vertices[i] = flags;
+            try (ObservedModelStore store = new ObservedModelStore(database, atlas)) {
+                store.put(variant, 7, model);
+            }
+            try (ObservedModelStore reopened = new ObservedModelStore(database, atlas)) {
+                ModelSnapshot fixed = reopened.get(variant, 7, true);
+                assertArrayEquals(model.vertices, reopened.get(variant, 7).vertices, 0.000001f);
+                for (int i = 5; i < model.vertices.length; i += 6) model.vertices[i] = flags | 2;
+                assertArrayEquals(model.vertices, fixed.vertices, 0.000001f);
+                assertEquals(model.colour(7), fixed.colour(7));
+            }
+        }
+    }
+
+    @Test
     public void badReplacementAndUnreadableEntriesFallBackIndependently() throws Exception {
         Path database = temporary.getRoot()
             .toPath();

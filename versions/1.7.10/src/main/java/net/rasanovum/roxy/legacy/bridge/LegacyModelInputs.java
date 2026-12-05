@@ -183,7 +183,7 @@ public final class LegacyModelInputs {
                 .warn("Cached block {}:{} is unavailable; using stone for its saved terrain", name, metadata);
         } else {
             snapshot = store == null || (appearance.isEmpty() && !needsTile(block, metadata)) ? null
-                : store.get(modelName, metadata);
+                : store.get(modelName, metadata, ConnectedTextures.isStandardChiselCube(block, metadata));
             if (snapshot == null) snapshot = capture(block, metadata);
             else MODELS.remember(key + ":observed", snapshot);
         }
@@ -250,17 +250,21 @@ public final class LegacyModelInputs {
         try {
             float[][] fluidFaces = fluid ? new float[6][] : null;
             float[] vertices;
+            // These renderers use vanilla directional lighting even when neighboring blocks darken
+            // the captured vertex colors enough to hide the usual face multipliers.
+            boolean standardShade = fluid || block.getRenderType() == 0
+                || ConnectedTextures.isStandardChiselCube(block, metadata);
             if (fluid) {
                 for (int face = 0; face < 6; face++) {
                     fluidFace[0] = face;
-                    fluidFaces[face] = geometry(manager, access, block, colour, false, wx, wy, wz);
+                    fluidFaces[face] = geometry(manager, access, block, colour, false, standardShade, wx, wy, wz);
                 }
                 vertices = fluidFaces[1];
                 fluidFace[0] = -1;
             } else {
                 boolean cullConnectedFaces = world != null && ConnectedTextures.applies(block, metadata)
                     && !ConnectedTextures.forceAllFaces(block);
-                vertices = geometry(manager, access, block, colour, !cullConnectedFaces, wx, wy, wz);
+                vertices = geometry(manager, access, block, colour, !cullConnectedFaces, standardShade, wx, wy, wz);
             }
             if (world != null && vertices.length == 0
                 && !(ConnectedTextures.applies(block, metadata) && !ConnectedTextures.forceAllFaces(block)
@@ -421,7 +425,7 @@ public final class LegacyModelInputs {
     }
 
     private static float[] geometry(Class<?> manager, IBlockAccess access, Block block, int colour, boolean allFaces,
-        int x, int y, int z) throws Exception {
+        boolean standardShade, int x, int y, int z) throws Exception {
         try (ModelCaptureSession capture = new ModelCaptureSession(manager)) {
             Tessellator tess = capture.tessellator;
             tess.startDrawingQuads();
@@ -441,9 +445,6 @@ public final class LegacyModelInputs {
             IIcon badIndexError = errorSprite(atlas, "angelica:error_block_1");
             boolean materialColours = colour == 0xffffff
                 && VisualConnections.usesMaterialColours(block, access, x, y, z);
-            // Standard RenderBlocks cubes and liquids use directional lighting even when the capture omits the flag.
-            boolean standardShade = block.getRenderType() == 0 || block.getMaterial()
-                .isLiquid();
             for (Object quad : quads) {
                 quadReader.copy(quad, vertices, cursor, colour, standardShade, materialColours);
                 cursor += 24;

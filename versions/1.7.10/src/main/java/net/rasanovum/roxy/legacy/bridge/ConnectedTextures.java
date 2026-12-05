@@ -27,11 +27,14 @@ import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 public final class ConnectedTextures {
 
     private static final int PACK = 1, CHISEL_ICONS = 2, CHISEL_QUADRANTS = 4, EXTRA_UTILITIES = 8, FUSED_QUARTZ = 16;
+    // Stored alongside the texture modes, but never used in an appearance signature.
+    private static final int STANDARD_CHISEL_CUBE = 32;
     private static final Map<Block, Modes> modes = new IdentityHashMap<Block, Modes>();
     private static Block lastBlock;
     private static Modes lastModes;
     private static final Map<IIcon, int[]> subTextures = new IdentityHashMap<IIcon, int[]>();
     private static final Class<?> chiselBlock = optional("team.chisel.ctmlib.ICTMBlock");
+    private static final Class<?> carvable = optional("team.chisel.block.BlockCarvable");
     private static final Class<?> chiselFacade = optional("com.cricketcraft.chisel.api.IFacade");
     private static final Class<?> chiselConnectable = optional("com.cricketcraft.chisel.api.IConnectable");
     private static final Class<?> virtualIcon = optional("team.chisel.ctmlib.TextureSubmap$TextureVirtual");
@@ -75,6 +78,10 @@ public final class ConnectedTextures {
         return mode(block, metadata) != 0;
     }
 
+    static boolean isStandardChiselCube(Block block, int metadata) {
+        return block.getClass() == carvable && (traits(block, metadata) & STANDARD_CHISEL_CUBE) != 0;
+    }
+
     /** Internal glass faces remain culled even when two adjoining variants receive different Voxy IDs. */
     public static boolean forceAllFaces(Block block) {
         try {
@@ -108,6 +115,10 @@ public final class ConnectedTextures {
     }
 
     private static int mode(Block block, int meta) {
+        return traits(block, meta) & ~STANDARD_CHISEL_CUBE;
+    }
+
+    private static int traits(Block block, int meta) {
         Modes values = lastModes;
         if (lastBlock != block) {
             values = modes.get(block);
@@ -132,6 +143,7 @@ public final class ConnectedTextures {
                 if (type.equals("CUSTOM") || type.equals("CTMX")) mode |= CHISEL_QUADRANTS | CHISEL_ICONS;
                 else if (!(type.equals("NORMAL") || type.equals("TOPSIDE") || type.equals("TOPBOTSIDE")))
                     mode |= CHISEL_ICONS;
+                if (block.getClass() == carvable && hasStandardSubmap(manager)) mode |= STANDARD_CHISEL_CUBE;
             }
             if (!pack.tiles.isEmpty() || extraIcon != null) {
                 for (int face = 0; face < 6; face++) {
@@ -150,6 +162,51 @@ public final class ConnectedTextures {
             values.extended.put(meta, mode + 1);
         }
         return mode;
+    }
+
+    private static boolean hasStandardSubmap(Object info) {
+        // A mod can explicitly supply its own submap manager, even for a variation with a stock texture type.
+        if (info == null || !info.getClass()
+            .getName()
+            .equals("com.cricketcraft.chisel.api.carving.VariationInfoBase")) return false;
+        try {
+            Field delegate = info.getClass()
+                .getDeclaredField("manager");
+            delegate.setAccessible(true);
+            Object manager = delegate.get(info);
+            if (manager == null) return false;
+            Class<?> implementation = manager.getClass();
+            String base = "com.cricketcraft.chisel.api.rendering.TextureType$SubmapManager";
+            if (!implementation.getName()
+                .equals(base + "Default")
+                && !implementation.getName()
+                    .equals(base + "ExistingIcon"))
+                return false;
+            Field type = implementation.getSuperclass()
+                .getDeclaredField("type");
+            type.setAccessible(true);
+            return usesStandardFaces(((Enum<?>) type.get(manager)).name());
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError unsupported) {
+            return false;
+        }
+    }
+
+    static boolean usesStandardFaces(String textureType) {
+        // These stock managers leave the original RenderBlocks in place. CTMRenderer calls its renderStandardBlock.
+        switch (textureType) {
+            case "NORMAL":
+            case "TOPSIDE":
+            case "TOPBOTSIDE":
+            case "CTMH":
+            case "V9":
+            case "V4":
+            case "R16":
+            case "R9":
+            case "R4":
+                return true;
+            default:
+                return false;
+        }
     }
 
     public static String signature(Block block, int metadata, IBlockAccess world, int x, int y, int z) {

@@ -3,6 +3,7 @@ package net.rasanovum.roxy.legacy.bridge;
 /** RenderBlocks writes directional shade into vertex colour before GTNHLib captures the quad. */
 public final class LegacyVertexColour {
 
+    static final int DIRECTIONAL_SHADE = 2;
     // The capture stores metadata in a float. These 22 integer bits survive that conversion exactly.
     private static final int MATERIAL_FLAG = 8;
     static final int MAX_METADATA = (1 << 22) - 1;
@@ -10,7 +11,7 @@ public final class LegacyVertexColour {
     private LegacyVertexColour() {}
 
     public static int metadata(int abgr, int blockTint, boolean shaded, boolean materialColours) {
-        int flags = 1 | (shaded ? 2 : 0);
+        int flags = 1 | (shaded ? DIRECTIONAL_SHADE : 0);
         int r = abgr & 255, g = (abgr >>> 8) & 255, b = (abgr >>> 16) & 255;
         boolean grey = r == g && g == b;
         if (blockTint != 0xffffff) return grey ? flags : flags | 4;
