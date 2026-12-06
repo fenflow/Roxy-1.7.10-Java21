@@ -19,14 +19,16 @@ Voxy is a Fabric exclusive LOD rendering mod. Roxy provides a translation layer 
 3.  Download [lwjgl3ify](https://www.curseforge.com/minecraft/mc-mods/lwjgl3ify)
 4.  Set instance to use Java 21+
 5.  Download [This version of voxy](https://modrinth.com/mod/voxy/version/H3w2nVdU) and place it in the mods folder
-6.  Profit
+6.  After joining the world for the first time type `/roxy on`
+7.  Profit
 
-If you aren't seeing any changes type `/roxy on` command in chat to turn it on.
+### If you aren't seeing any changes type `/roxy on` command in chat to turn it on.
 
 **OpenGL is required.** Vulkan and other SDL-GPU
 backends cannot run Roxy/Voxy's OpenGL renderer. Since 0.4.3, Roxy disables its
 renderer on these backends and displays a message asking you to switch to OpenGL
 and restart Minecraft.
+When original voxy gets vulkan support, this mod will be updated to use it too.
 
 ## AI disclosure
 
